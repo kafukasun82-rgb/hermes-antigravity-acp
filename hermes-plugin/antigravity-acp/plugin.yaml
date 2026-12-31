@@ -70,6 +70,11 @@ config_schema:
     default: 0.05
     label: "Parked tool-call collect window (seconds)"
     description: "Seconds to gather near-simultaneous Parked-MCP tools/call requests into one tool_calls turn (clamped 0.0 to 5.0). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS."
+  detach_long_calls:
+    type: bool
+    default: false
+    label: "Parked: detach long-running tool calls"
+    description: "Opt-in (default off): when a handed Parked-MCP tool call outlives the 170s parked deadline, cancel only the native ACP prompt and keep the warm session/connection alive so the completed result is delivered via a warm follow-up session/prompt instead of retiring and cold-replaying. Fails closed back to retire + cold replay if cancel does not settle or the connection drops. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_DETACH_LONG_CALLS=1." 
   initialize_timeout_seconds:
     type: float
     default: 60.0

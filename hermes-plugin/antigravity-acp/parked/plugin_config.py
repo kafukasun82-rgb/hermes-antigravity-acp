@@ -633,6 +633,27 @@ def collect_window_seconds(
     return max(0.0, min(raw, maximum))
 
 
+DETACH_LONG_CALLS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_DETACH_LONG_CALLS"
+
+
+def detach_long_calls(
+    *,
+    default: bool = False,
+    source_env: Mapping[str, str] | None = None,
+) -> bool:
+    """Opt-in (default off, issue #312): detach >170s parked calls instead of retiring.
+
+    Resolved via ``HERMES_ANTIGRAVITY_ACP_MCP_DETACH_LONG_CALLS`` (``"1"`` enables)
+    > ``config.yaml`` ``detach_long_calls`` > ``default`` (``False``).
+    """
+    return resolve_bool_flag(
+        "detach_long_calls",
+        DETACH_LONG_CALLS_ENV,
+        default=default,
+        source_env=source_env,
+    )
+
+
 def collapse_effort_models() -> bool:
     """Opt-out (default on, issue #185): present ``<base>-<level>`` sibling model ids as one ``<base>`` row.
 
