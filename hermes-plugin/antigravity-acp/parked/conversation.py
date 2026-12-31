@@ -99,12 +99,27 @@ from .matcher import (
     trailing_tool_round,
     view_after,
 )
-from .parked_mcp import DEFAULT_DEADLINE_SECONDS, ParkedCall, ParkedMcpServer
+from .parked_mcp import (
+    DEFAULT_DEADLINE_SECONDS,
+    ParkedCall,
+    ParkedMcpServer,
+    is_valid_mcp_server_name,
+)
 from .permission import PermissionGate
 from .session import AcpSession, new_session, resume_session, switch_model
 from .vendor_digest import vendor_turn_digest
 
 logger = logging.getLogger(__name__)
+
+
+def _stable_mcp_server_name(key: str) -> str:
+    """Deterministic opaque ``hermes-<8hex>`` MCP server name per keyed conversation.
+
+    Keeping one server name across idle reaping and disk-backed ``session/resume`` prevents
+    the model from calling stale ``mcp_hermes-<old>_*`` prefixes recorded in the native
+    trajectory and avoids leaking orphaned per-server schema cache directories on disk.
+    """
+    return "hermes-" + hashlib.sha256(key.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
 
 STEP_DEADLINE_SECONDS = 300.0  # per model step (no ACP activity); covers long xhigh thinking steps (< 900s watchdog)
 COLLECT_WINDOW_SECONDS = _plugin_config.COLLECT_WINDOW_SECONDS_DEFAULT  # 0.05s: gather near-simultaneous tools/call into one tool_calls
@@ -2190,11 +2205,18 @@ class Conversation:
             conn = self._connection(model)
             if not conn.supports_session_resume:
                 return "ACP server does not advertise sessionCapabilities.resume"
+            saved_server_name = ckpt.get("mcp_server_name")
+            server_name = (
+                saved_server_name
+                if is_valid_mcp_server_name(saved_server_name)
+                else (_stable_mcp_server_name(self.key) if self.key and not self.stateless else None)
+            )
             server = ParkedMcpServer(
                 mcp_tools(tools),
                 lambda call: self._on_call(gen, call),
                 deadline=self.call_deadline,
                 on_deadline=lambda call: self._on_deadline(gen, call),
+                server_name=server_name,
             ).start()
             gate = PermissionGate(
                 server.server_name,
@@ -2471,8 +2493,14 @@ class Conversation:
             if superseded:
                 raise ProviderError("superseded while waiting for ACP open lock")
             conn = self._connection(model)
-            server = ParkedMcpServer(mcp_tools(tools), lambda call: self._on_call(gen, call), deadline=self.call_deadline,
-                                     on_deadline=lambda call: self._on_deadline(gen, call)).start()
+            server_name = _stable_mcp_server_name(self.key) if self.key and not self.stateless else None
+            server = ParkedMcpServer(
+                mcp_tools(tools),
+                lambda call: self._on_call(gen, call),
+                deadline=self.call_deadline,
+                on_deadline=lambda call: self._on_deadline(gen, call),
+                server_name=server_name,
+            ).start()
             gate = PermissionGate(server.server_name, server.tool_names,
                                   on_foreign_tool_call=lambda _u: self.events.put((gen, "foreign", None)),
                                   on_our_tool_completed=server.mark_completed,
@@ -3138,6 +3166,7 @@ class Conversation:
                             "model": self.model,
                             "effective_model": self.session.effective_model,
                             "fence": self.fence,
+                            "mcp_server_name": self.server.server_name if self.server is not None else "",
                             "sent_est": self._sent_est,
                             "gen_output_est": self._gen_output_est,
                             "image_count": self.images.total_count,

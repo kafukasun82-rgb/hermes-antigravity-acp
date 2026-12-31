@@ -68,6 +68,19 @@ def in_thread(fn, *a, **kw):
     return t, out
 
 
+def test_explicit_server_name_validated_and_preserved():
+    server = ParkedMcpServer(TOOLS, lambda _c: None, server_name="hermes-0123abcd").start()
+    try:
+        assert server.server_name == "hermes-0123abcd"
+        assert server.acp_mcp_server_config()["name"] == "hermes-0123abcd"
+    finally:
+        server.close()
+
+    for bad in ("", "hermes-1234", "hermes-0123ABCD", "other-0123abcd", "../hermes-0123abcd"):
+        with pytest.raises(ValueError):
+            ParkedMcpServer(TOOLS, lambda _c: None, server_name=bad)
+
+
 def test_transport_invariants(make):
     server, _ = make()
     cfg = server.acp_mcp_server_config()
