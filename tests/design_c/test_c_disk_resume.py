@@ -85,7 +85,11 @@ def test_disk_resume_across_registry_restart_sends_delta_and_runs_new_mcp_tool(t
         reg2.close_all()
 
     ev = events(log)
-    assert [e["ev"] for e in ev if e["ev"] in ("new", "resume")] == ["new", "resume"]
+    new_and_resume = [e for e in ev if e["ev"] in ("new", "resume")]
+    assert [e["ev"] for e in new_and_resume] == ["new", "resume"]
+    assert ckpt.get("mcp_server_name")
+    assert new_and_resume[0]["mcp_server"] == ckpt["mcp_server_name"]
+    assert new_and_resume[1]["mcp_server"] == ckpt["mcp_server_name"]
     prompts = [e for e in ev if e["ev"] == "prompt"]
     assert len(prompts) == 2 and prompts[1]["sid"] == "s1"
     assert prompts[1]["text"] == "turn 2"
@@ -394,4 +398,62 @@ def test_disk_resume_closes_and_detaches_resumed_session_when_select_model_fails
         assert conv2.session.session_id in conv2.conn._sessions
     finally:
         reg2.close_all()
+
+
+def test_disk_resume_preserves_saved_server_name_and_handles_legacy_invalid_and_guests(tmp_path: Path) -> None:
+    store = tmp_path / "parked-sessions.json"
+    log = tmp_path / "srv.log"
+    msgs = [SYS, {"role": "user", "content": "u1"}]
+
+    # 1. Zero-tool keyed conversation persists deterministic mcp_server_name and reuses it on resume.
+    reg1 = Registry(_make_spawn(log, [[{"text": "r1"}]]), resume_store_path=store, resume_scope="sc")
+    try:
+        r1 = reg1.get("k-srv").run(msgs, [], "fake-model-a-low")
+        assert r1["text"] == "r1"
+        ckpt1 = load_parked_checkpoint(store, "k-srv", expected_scope="sc", ttl_seconds=3600)
+        assert ckpt1 is not None and ckpt1.get("mcp_server_name", "").startswith("hermes-")
+    finally:
+        reg1.close_all()
+
+    # 2. If checkpoint explicitly stores another valid server_name, resume preserves that exact name.
+    raw = json.loads(store.read_text(encoding="utf-8"))
+    for entry in raw["entries"].values():
+        entry["mcp_server_name"] = "hermes-cafebabe"
+    store.write_text(json.dumps(raw), encoding="utf-8")
+
+    msgs2 = [*msgs, {"role": "assistant", "content": "r1"}, {"role": "user", "content": "u2"}]
+    reg2 = Registry(_make_spawn(log, [[{"text": "r1"}], [{"text": "r2"}]]), resume_store_path=store, resume_scope="sc")
+    try:
+        r2 = reg2.get("k-srv").run(msgs2, [], "fake-model-a-low")
+        assert r2["text"] == "r2"
+    finally:
+        reg2.close_all()
+    resume_ev = [e for e in events(log) if e["ev"] == "resume"]
+    assert resume_ev[-1]["mcp_server"] == "hermes-cafebabe"
+
+    # 3. Invalid/tampered mcp_server_name in checkpoint is stripped fail-closed; legacy checkpoints still load.
+    raw2 = json.loads(store.read_text(encoding="utf-8"))
+    for entry in raw2["entries"].values():
+        entry["mcp_server_name"] = "../evil-name"
+    store.write_text(json.dumps(raw2), encoding="utf-8")
+    sanitized = load_parked_checkpoint(store, "k-srv", expected_scope="sc", ttl_seconds=3600)
+    assert sanitized is not None and "mcp_server_name" not in sanitized
+
+    for entry in raw2["entries"].values():
+        entry.pop("mcp_server_name", None)
+    store.write_text(json.dumps(raw2), encoding="utf-8")
+    legacy = load_parked_checkpoint(store, "k-srv", expected_scope="sc", ttl_seconds=3600)
+    assert legacy is not None and "mcp_server_name" not in legacy
+
+    # 4. Stateless guests do not reuse keyed server names and keep distinct random names.
+    glog = tmp_path / "guest.log"
+    reg3 = Registry(_make_spawn(glog, [[{"text": "g1"}], [{"text": "g2"}]]), resume_store_path=store, resume_scope="sc")
+    try:
+        reg3.guest().run(msgs, TOOLS, "fake-model-a-low")
+        reg3.guest().run(msgs, TOOLS, "fake-model-a-low")
+    finally:
+        reg3.close_all()
+    guest_names = [e["mcp_server"] for e in events(glog) if e["ev"] == "new"]
+    assert len(guest_names) == 2 and guest_names[0] != guest_names[1]
+    assert ckpt1["mcp_server_name"] not in guest_names
 

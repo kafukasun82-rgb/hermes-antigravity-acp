@@ -147,6 +147,16 @@ def _tool_result(req_id: Any, text: str, is_error: bool, images: list[tuple[str,
     return {"jsonrpc": "2.0", "id": req_id, "result": {"content": content, "isError": is_error}}
 
 
+def is_valid_mcp_server_name(name: Any) -> bool:
+    """Return True iff *name* matches the opaque ``hermes-<8 lowercase hex>`` server-name contract."""
+    return (
+        isinstance(name, str)
+        and len(name) == 15
+        and name.startswith("hermes-")
+        and all(c in "0123456789abcdef" for c in name[7:])
+    )
+
+
 class ParkedMcpServer:
     def __init__(
         self,
@@ -155,9 +165,15 @@ class ParkedMcpServer:
         *,
         deadline: float = DEFAULT_DEADLINE_SECONDS,
         on_deadline: Callable[[ParkedCall], None] | None = None,
+        server_name: str | None = None,
     ) -> None:
         """``tools``: MCP tool dicts (``name``, ``description``, ``inputSchema``)."""
-        self.server_name = "hermes-" + secrets.token_hex(4)
+        if server_name is not None:
+            if not is_valid_mcp_server_name(server_name):
+                raise ValueError(f"invalid ParkedMcpServer server_name: {server_name!r}")
+            self.server_name = server_name
+        else:
+            self.server_name = "hermes-" + secrets.token_hex(4)
         self._token = secrets.token_urlsafe(32)
         self._path = "/mcp/" + secrets.token_urlsafe(12)
         self._tools = {str(t["name"]): t for t in tools}

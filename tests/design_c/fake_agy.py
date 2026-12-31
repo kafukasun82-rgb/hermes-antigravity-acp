@@ -194,7 +194,7 @@ def main():
                 state["next_sid"] += 1
             sid = f"s{state['next_sid']}"
             state["sessions"][sid] = params["mcpServers"][0] if params.get("mcpServers") else None
-            log(ev="new", sid=sid, meta=params.get("_meta"))
+            log(ev="new", sid=sid, meta=params.get("_meta"), mcp_server=(params["mcpServers"][0].get("name") if params.get("mcpServers") else None))
             result: dict = {"sessionId": sid}
             if B.get("available_models") is not None:
                 result["models"] = {"availableModels": B["available_models"]}
@@ -209,7 +209,7 @@ def main():
                 emit(reply)
         elif method == "session/resume":
             sid = str(params.get("sessionId") or "")
-            log(ev="resume", sid=sid, cwd=params.get("cwd"), meta=params.get("_meta"))
+            log(ev="resume", sid=sid, cwd=params.get("cwd"), meta=params.get("_meta"), mcp_server=(params["mcpServers"][0].get("name") if params.get("mcpServers") else None))
             if B.get("resume_error") is not None:
                 emit({"jsonrpc": "2.0", "id": rid, "error": B["resume_error"]})
                 continue

@@ -461,7 +461,17 @@ def _validate_parked_entry(raw: Any) -> dict[str, Any] | None:
         for item in raw_seen[:_MAX_SEEN_SYS_DIGESTS]:
             if isinstance(item, str) and len(item) == 64:
                 seen_sys_msgs.append(item)
-    return {
+    raw_server_name = raw.get("mcp_server_name")
+    mcp_server_name = ""
+    if isinstance(raw_server_name, str):
+        candidate = raw_server_name.strip()
+        if (
+            len(candidate) == 15
+            and candidate.startswith("hermes-")
+            and all(c in "0123456789abcdef" for c in candidate[7:])
+        ):
+            mcp_server_name = candidate
+    entry: dict[str, Any] = {
         "session_id": session_id,
         "scope": scope,
         "consumed": consumed,
@@ -477,6 +487,9 @@ def _validate_parked_entry(raw: Any) -> dict[str, Any] | None:
         "seen_sys_msgs": seen_sys_msgs,
         "updated_at": float(updated_at),
     }
+    if mcp_server_name:
+        entry["mcp_server_name"] = mcp_server_name
+    return entry
 
 
 def _purge_parked_entries(
