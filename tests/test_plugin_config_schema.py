@@ -567,6 +567,46 @@ def test_collapse_effort_models_default_opt_out_and_env(monkeypatch, tmp_path) -
     assert pc.collapse_effort_models() is True
 
 
+def test_detach_long_calls_defaults_off_and_honors_config_and_env(monkeypatch, tmp_path) -> None:
+    home = tmp_path / "hermes"
+    _clear_acp_env(monkeypatch)
+    _load_standalone_parked(monkeypatch, home)
+    pc = sys.modules["antigravity_acp_mcp.plugin_config"]
+
+    assert pc.detach_long_calls() is False
+
+    cfg = _write_config(
+        home,
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        detach_long_calls: true\n",
+    )
+    assert pc.detach_long_calls() is True
+
+    _bump_write(
+        cfg,
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        detach_long_calls: false\n",
+    )
+    assert pc.detach_long_calls() is False
+
+    env_key = "HERMES_ANTIGRAVITY_ACP_MCP_DETACH_LONG_CALLS"
+    monkeypatch.setenv(env_key, "1")
+    assert pc.detach_long_calls() is True
+    monkeypatch.setenv(env_key, "0")
+    assert pc.detach_long_calls() is False
+    monkeypatch.setenv(env_key, "false")
+    assert pc.detach_long_calls() is False
+    monkeypatch.setenv(env_key, "off")
+    assert pc.detach_long_calls() is False
+    assert pc.detach_long_calls(source_env={env_key: "1"}) is True
+
+
 def test_resolve_int_accepts_whole_number_float_and_rejects_fractional(
     monkeypatch, tmp_path
 ) -> None:

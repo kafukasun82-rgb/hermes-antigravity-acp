@@ -261,10 +261,16 @@ def main():
         elif method == "session/cancel":
             token = state["inflight"]
             log(ev="cancel", sid=params.get("sessionId"))
+            if B.get("ignore_cancel"):
+                continue
             if token and not token["done"]:
                 token["cancelled"] = True
                 token["done"] = True
-                emit({"jsonrpc": "2.0", "id": token["rid"], "result": {"stopReason": "cancelled"}})
+                reply = {"jsonrpc": "2.0", "id": token["rid"], "result": {"stopReason": "cancelled"}}
+                if B.get("cancel_delay"):
+                    threading.Timer(float(B["cancel_delay"]), emit, args=(reply,)).start()
+                else:
+                    emit(reply)
         elif rid is not None and method:
             emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "nf"}})
 

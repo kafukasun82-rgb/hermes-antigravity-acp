@@ -74,6 +74,7 @@ EXPECTED_CONFIG_SCHEMA_TYPES = {
     "max_sessions_per_conn": "int",
     "step_deadline_seconds": "float",
     "collect_window_seconds": "float",
+    "detach_long_calls": "bool",
     "initialize_timeout_seconds": "float",
     "discovery_ttl_seconds": "float",
     "max_failovers": "int",

@@ -640,6 +640,14 @@ class _Images:
     def total_count(self) -> int:
         return self._offset + len(self.items)
 
+    def image_sentinel(self, mime: str, data: str) -> str:
+        """Register a raw ``(mime, base64)`` image and return its private sentinel for ``blocks()``."""
+        n = self._index.get(data)
+        if n is None:
+            self.items.append((mime, data))
+            n = self._index[data] = self._offset + len(self.items)
+        return f"{self._tag}{n}\x1f"
+
     def text(self, content: Any) -> str:
         if not isinstance(content, list) or (not images(content) and not audios(content)):
             return _text(content)
@@ -1560,11 +1568,117 @@ def _inflight_view(messages: list[dict[str, Any]]) -> TurnView:
     return TurnView(consumed=len(msgs), prefix_fp=fingerprint(msgs), live=True, seen=tuple(project(m) for m in msgs))
 
 
+DETACH_CANCEL_WAIT_SECONDS = 8.0  # parked call deadline is 170 s; unified CLI MCP limit is 180 s
+DETACHED_TEXT_PART_BYTES = 150_000
+MAX_DETACHED_TEXT_BYTES = 900_000
+MAX_DETACHED_IMAGE_PROMPT_CHARS = 16_000_000
+DETACHED_BUSY_TEXT = (
+    "not executed: this prompt is being cancelled after a long-running tool call was detached; "
+    "wait for the next message with the completed tool result"
+)
+DETACHED_REPEAT_TEXT = (
+    "not executed: this exact call has just finished and its result is in the message above; "
+    "issue it again only if it really has to run a second time"
+)
+DETACHED_PREAMBLE = (
+    "The last tool call above ran longer than this runtime can wait for, so its step was closed while the "
+    "tool kept running. It has now finished normally: it ran exactly once and its complete result is below. "
+    "Ignore any cancelled or interrupted status shown for it and do not run it again."
+)
+
+
+def _detached_call_label(call: Any) -> str:
+    """Name a detached tool result by tool and arguments (the plugin-minted call id is opaque to the model)."""
+    args = _trim_utf8_middle(canonical_args(getattr(call, "arguments", None)), 600, label="arguments")
+    return f"{getattr(call, 'name', '') or 'tool'} {args}"
+
+
+def _split_utf8_text(text: str, limit: int) -> list[str]:
+    """Split *text* into UTF-8 chunks of at most *limit* bytes, preferring newline boundaries."""
+    if _utf8_bytes(text) <= limit:
+        return [text]
+    out: list[str] = []
+    remaining = text
+    while remaining:
+        if _utf8_bytes(remaining) <= limit:
+            out.append(remaining)
+            break
+        raw = remaining.encode("utf-8")
+        cut = raw[:limit].decode("utf-8", errors="ignore")
+        if not cut:
+            cut = remaining[0]
+        nl = cut.rfind("\n")
+        if nl > len(cut) // 2:
+            cut = cut[: nl + 1]
+        out.append(cut)
+        remaining = remaining[len(cut) :]
+    return out
+
+
+def _render_detached_prompts(
+    items: list[tuple[str, str, list[tuple[str, str]]]],
+    imgs: _Images,
+    fence: str,
+) -> list[list[dict[str, Any]]]:
+    """Format detached tool outputs (text + native image blocks) into one or more warm ``session/prompt`` payloads."""
+    units: list[tuple[str, int, int]] = []  # (sentinel text, utf8 bytes, base64 chars; 0 = text-only)
+    for label, text_out, img_items in items:
+        body = text_out if text_out else ("(no output)" if not img_items else "")
+        if body:
+            whole = _trim_utf8_middle(body, MAX_DETACHED_TEXT_BYTES, label="tool output")
+            pieces = _split_utf8_text(whole, DETACHED_TEXT_PART_BYTES)
+            for idx, piece in enumerate(pieces, 1):
+                suffix = f" (piece {idx} of {len(pieces)})" if len(pieces) > 1 else ""
+                unit = f"[Text output of {label}{suffix}]\n<<<{fence}\n{piece}\n{fence}>>>"
+                units.append((unit, _utf8_bytes(unit), 0))
+        for idx, (mime, data) in enumerate(img_items, 1):
+            suffix = f" (image {idx} of {len(img_items)})" if len(img_items) > 1 else ""
+            unit = f"[Image from {label}{suffix}]\n{imgs.image_sentinel(mime, data)}"
+            units.append((unit, _utf8_bytes(unit), max(1, len(data))))
+    if not units:
+        units.append(("(no output)", len("(no output)"), 0))
+    chunks: list[list[str]] = [[]]
+    n_img = text_bytes = img_chars = 0
+    for unit, unit_bytes, chars in units:
+        if chunks[-1] and (
+            n_img + bool(chars) > MAX_PROMPT_IMAGES
+            or img_chars + chars > MAX_DETACHED_IMAGE_PROMPT_CHARS
+            or text_bytes + unit_bytes > MAX_REPLAY_BYTES - 8_192
+        ):
+            chunks.append([])
+            n_img = text_bytes = img_chars = 0
+        chunks[-1].append(unit)
+        n_img += bool(chars)
+        text_bytes += unit_bytes
+        img_chars += chars
+    total = len(chunks)
+    prompts: list[list[dict[str, Any]]] = []
+    for index, chunk in enumerate(chunks, 1):
+        part = f" (part {index}/{total})" if total > 1 else ""
+        lines = [
+            DETACHED_PREAMBLE,
+            f"Output of the tool calls above{part}, each item under the call it came from:",
+            *chunk,
+        ]
+        if index < total:
+            lines.append("More follows. Do not act on it yet and do not call tools.\nReply with exactly: ACK")
+        else:
+            lines.append(
+                "Continue with the user's request, using the tool results above and these items. Do not repeat "
+                "calls that already returned a result. If a call you planned in that step was cancelled or "
+                "not executed, issue it now."
+            )
+        prompts.append(imgs.blocks("\n\n".join(lines)))
+    return prompts
+
+
 class Conversation:
     def __init__(self, key: str, spawn: Callable[..., AcpConnection], *, stateless: bool = False,
                  step_deadline: float | None = None, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
                  terminal_tools: frozenset[str] = frozenset(),
                  collect_window: float | None = None,
+                 detach_long_calls: bool | None = None,
+                 detach_cancel_wait: float = DETACH_CANCEL_WAIT_SECONDS,
                  max_failovers: int | None = None, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
                  fence: str | None = None, max_sessions_per_conn: int | None = None,
@@ -1589,6 +1703,10 @@ class Conversation:
         self.stateless = stateless
         self._step_deadline_override = float(step_deadline) if step_deadline is not None else None
         self.call_deadline = call_deadline
+        self._detach_long_calls_override: bool | None = (
+            bool(detach_long_calls) if detach_long_calls is not None else None
+        )
+        self._detach_cancel_wait = max(0.05, float(detach_cancel_wait))
         self.terminal_tools = frozenset(terminal_tools)
         self._collect_window_override: float | None = (
             None
@@ -1632,6 +1750,10 @@ class Conversation:
         self.handed: list[ParkedCall] = []
         self.guard: set[tuple[str, str]] = set()
         self.guard_refusals = 0
+        self._prompt_seq = 0
+        self._step_detached = False
+        self._detached_cancelling = False
+        self._detached_guard: set[tuple[str, str]] = set()  # refuses ONE immediate repeat of a detached call
         # Issue #201: tool activity handed off during the CURRENT user turn. A vendor
         # quota-exhaustion refusal arriving after tools executed keeps the existing
         # content_filter shape instead of triggering automatic in-turn failover (the
@@ -1791,6 +1913,8 @@ class Conversation:
         need_open = False
         need_switch = False
         need_resume = False
+        need_detached_prompt = False
+        detached_handoff: dict[str, Any] | None = None
         switch_delta: list[dict[str, Any]] = []
         resume_delta: list[dict[str, Any]] = []
         resume_ckpt: dict[str, Any] | None = None
@@ -1850,16 +1974,25 @@ class Conversation:
                 # the live generation so sequential calls keep warm-slot reuse
                 # and tool-result continuations (resume_held) stay on the owner.
                 decision.kind, why = "guest", "concurrent auxiliary call"
-            if decision.kind == "resume_held" and (
-                any(images(result) for result in decision.tool_results.values())
-                or any(images(m.get("content")) for m in decision.steer_messages or ())
+            if (
+                decision.kind == "resume_held"
+                and (
+                    any(images(result) for result in decision.tool_results.values())
+                    or any(images(m.get("content")) for m in decision.steer_messages or ())
+                )
+                and not (
+                    self._step_detached
+                    and bool(getattr(getattr(self.session, "conn", None), "supports_images", False))
+                )
             ):
                 # Issue #304: agy 1.6.4 offloads MCP ImageContent above ~10 KB to
                 # disk, so a held answer carrying inline images would reach the
                 # model as a text placeholder. Replay instead: the image rides
                 # ACP session/prompt as a native block. Text-only turns keep
-                # the fast resume_held path. _retire() clears self.handed on
-                # the replay branch below.
+                # the fast resume_held path. When a long call was already detached
+                # on an image-capable connection (issue #312), the warm follow-up
+                # session/prompt delivers those images as native blocks directly.
+                # _retire() clears self.handed on the replay branch below.
                 decision.kind, why = "replay", "tool-result image replay"
             if decision.kind == "replay" and self.view.consumed and not why:
                 why = ("session retired (" + self.retire_reason + ")" if self.view.retired
@@ -1905,6 +2038,10 @@ class Conversation:
                         len(steer_msgs),
                     )
                 last_idx = len(self.handed) - 1
+                detached = self._step_detached
+                detached_items: list[tuple[str, str, list[tuple[str, str]]]] = []
+                if detached:
+                    self._detached_guard = {(c.name, canonical_args(c.arguments)) for c in self.handed}
                 for idx, call in enumerate(self.handed):
                     answer_text, answer_images = tool_answer(
                         decision.tool_results.get(call.id, ""), self._seen_sys_msgs
@@ -1921,6 +2058,14 @@ class Conversation:
                             joined = "\n\n".join(extra_texts)
                             answer_text = f"{answer_text}\n\n{joined}" if answer_text else joined
                         answer_images = extra_images
+                    if detached:
+                        # Issue #312: the MCP HTTP request was already detached and closed;
+                        # deliver text + native image blocks via a warm follow-up session/prompt
+                        # in finish() outside self.lock (_start_prompt prices them there).
+                        detached_items.append(
+                            (_detached_call_label(call), answer_text or "", list(answer_images or ()))
+                        )
+                        continue
                     # The tool result (text AND images) enters the server
                     # context here; _start_prompt is not called on this
                     # branch, so images must be priced at this point too
@@ -1931,6 +2076,15 @@ class Conversation:
                     )
                     call.answer(answer_text, answer_images)
                 self.handed = []
+                if detached:
+                    self._step_detached = False
+                    self._detached_cancelling = True
+                    need_detached_prompt = True
+                    detached_handoff = {
+                        "session": self.session,
+                        "prev_thread": self.prompt_thread,
+                        "items": detached_items,
+                    }
                 self.last_activity = time.monotonic()
                 self.text, self.reasoning = [], []
                 self.occupancy, self.frame_usage, self._occupancy_anchor = None, None, None
@@ -1946,7 +2100,7 @@ class Conversation:
                         getattr(self.session, "effective_model", None) or req_model or "antigravity-acp",
                     )
                 self.nudged = False
-                self.guard, self.guard_refusals = set(), 0
+                self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
                 self._turn_tool_activity = False  # issue #201: a new user turn measures tool activity from scratch
                 self.view = _inflight_view(messages)
                 self._start_prompt(gen, render_delta(decision.delta, self.images, self._seen_sys_msgs))
@@ -1958,7 +2112,7 @@ class Conversation:
                 self._turn_session_id = req_session_id
                 self._turn_model = req_model
                 self.nudged = False
-                self.guard, self.guard_refusals = set(), 0
+                self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
                 self._turn_tool_activity = False  # issue #201: switch derives from a new user delta
                 self.view = _inflight_view(messages)  # busy semantics match the continue branch
                 need_switch = True
@@ -1968,7 +2122,7 @@ class Conversation:
                 self._turn_session_id = req_session_id
                 self._turn_model = req_model
                 self.nudged = False
-                self.guard, self.guard_refusals = set(), 0
+                self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
                 self._turn_tool_activity = False  # issue #201: resumed messages start a fresh turn measure
                 self.view = _inflight_view(messages)  # live while resuming: concurrent /btw is a guest
                 need_resume = True
@@ -1987,14 +2141,15 @@ class Conversation:
         if invalidate_ckpt:
             self._clear_disk_checkpoint_unlocked()
         return {"gen": gen, "need_open": need_open, "need_switch": need_switch, "need_resume": need_resume,
+                "need_detached_prompt": need_detached_prompt, "detached_handoff": detached_handoff,
                 "switch_delta": switch_delta, "resume_delta": resume_delta, "resume_ckpt": resume_ckpt,
                 "messages": messages, "tools": tools, "model": model,
                 "tools_fp": tools_fp, "token": token, "thinking": thinking}
 
     def finish(self, h: dict, on_open: Callable[[], None] | None = None) -> dict:
-        """Open the session (or attempt disk-resume / in-place switch) if ``begin`` asked for it, then wait for
-        the step result. ``on_open`` runs once the open/resume/switch attempt is over (success or failure); the
-        gateway uses it to release its child-cap slot."""
+        """Open the session (or attempt disk-resume / in-place switch / detached follow-up) if ``begin`` asked for
+        it, then wait for the step result. ``on_open`` runs once the open/resume/switch attempt is over (success or
+        failure); the gateway uses it to release its child-cap slot."""
         gen = h["gen"]
         try:
             if h.get("need_resume"):
@@ -2004,10 +2159,112 @@ class Conversation:
                                          h["thinking"])
             elif h.get("need_switch"):
                 gen = self._switch_in_place(h)
+            elif h.get("need_detached_prompt"):
+                gen = self._deliver_detached_prompt(h)
         finally:
             if on_open is not None:
                 on_open()
         return self._await(h["messages"], gen, h["token"])
+
+    def _deliver_detached_prompt(self, h: dict) -> int:
+        """Issue #312: deliver completed results of a detached long call via a warm ``session/prompt``.
+
+        Runs OUTSIDE ``self.lock`` while waiting for the cancelled prompt thread to settle, honoring
+        user cancellation (``CancelledByUser``) promptly. If the cancelled prompt does not settle or
+        the ACP connection died, fails closed to ``_retire("detach-failed")`` + full cold replay.
+        """
+        gen = h["gen"]
+        token: threading.Event = h["token"]
+        handoff = h.get("detached_handoff") or {}
+        prev_session: AcpSession | None = handoff.get("session")
+        prev_thread: threading.Thread | None = handoff.get("prev_thread")
+        items: list[tuple[str, str, list[tuple[str, str]]]] = list(handoff.get("items") or ())
+
+        if prev_thread is not None and prev_thread.is_alive():
+            deadline = time.monotonic() + self._detach_cancel_wait
+            while prev_thread.is_alive():
+                if token.is_set():
+                    raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
+                if self.gen != gen or self.closed:
+                    return gen
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                prev_thread.join(timeout=min(0.1, rem))
+
+        if token.is_set():
+            raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
+
+        pending_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
+        fallback_gen: int | None = None
+        with self.lock:
+            if self.closed or self.gen != gen or self.session is not prev_session or prev_session is None:
+                return gen
+            thread_stuck = prev_thread is not None and prev_thread.is_alive()
+            conn_dead = bool(
+                getattr(prev_session.conn, "closed", False) or getattr(prev_session.conn, "exited", False)
+            )
+            if not thread_stuck and not conn_dead:
+                # Discard any stray chunks or partial usage_update frames emitted by the cancelled prompt
+                # before cancel settled so they cannot taint the next turn's usage_contract hop chain.
+                while True:
+                    try:
+                        prev_session.updates.get_nowait()
+                    except queue.Empty:
+                        break
+                # Discard any stale end/error events queued for the cancelled prompt before _prompt_seq bumped.
+                kept_events: list[tuple[int, str, Any]] = []
+                while True:
+                    try:
+                        ev = self.events.get_nowait()
+                    except queue.Empty:
+                        break
+                    if ev[0] == gen and ev[1] in ("end", "error"):
+                        continue
+                    kept_events.append(ev)
+                for ev in kept_events:
+                    self.events.put(ev)
+                _, pending_usage = self._rebind_session_usage(
+                    prev_session,
+                    self._turn_session_id,
+                    getattr(prev_session, "effective_model", None) or self._turn_model or "antigravity-acp",
+                )
+                self._detached_cancelling = False
+                prompts = _render_detached_prompts(items, self.images, self.fence)
+                self._pending_prompts = prompts[1:]
+                # Goes through _start_prompt() so _hop_wm/_hop_seg_base/_hop_dirty/_last_hop_ratio reset
+                # cleanly while PermissionGate and _turn_tool_activity remain intact.
+                self._start_prompt(gen, prompts[0])
+                logger.info(
+                    "acp-mcp: delivered %d detached tool result(s) (%d image(s)) via %d warm session/prompt(s)",
+                    len(items),
+                    sum(len(imgs) for _, _, imgs in items),
+                    len(prompts),
+                )
+            else:
+                logger.warning(
+                    "acp-mcp: warm detached handoff degraded (thread_stuck=%s conn_dead=%s); replaying instead",
+                    thread_stuck,
+                    conn_dead,
+                )
+                pending_usage = self._retire("detach-failed")
+                fallback_gen = self.gen
+                self.nudged = False
+                self._turn_tool_activity = False
+                self.view = _inflight_view(h["messages"])
+        self._flush_usage(pending_usage)
+        if fallback_gen is not None:
+            self._open_interruptibly(
+                fallback_gen,
+                h["messages"],
+                h["tools"],
+                h["model"],
+                h["tools_fp"],
+                h["token"],
+                h["thinking"],
+            )
+            return fallback_gen
+        return gen
 
     def _switch_in_place(self, h: dict) -> int:
         """Issue #180: attempt the mid-session model/thinking switch OUTSIDE self.lock.
@@ -2266,7 +2523,7 @@ class Conversation:
                 self._gen_output_est = int(ckpt.get("gen_output_est") or 0)
                 self.images = _Images(start_number=int(ckpt.get("image_count") or 0))
                 self._seen_sys_msgs = set(ckpt.get("seen_sys_msgs") or ())
-                self.guard, self.guard_refusals = set(), 0
+                self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
                 self.view = _inflight_view(messages)
                 age_s = max(0.0, time.time() - float(ckpt.get("updated_at") or time.time()))
                 logger.info(
@@ -2523,7 +2780,7 @@ class Conversation:
                     getattr(session, "effective_model", None) or self._turn_model or "antigravity-acp",
                 )
                 self.tools_fp, self.model = tools_fp, f"{model or ''}|{thinking or ''}"
-                self.guard, self.guard_refusals = trailing_tool_round(messages), 0
+                self.guard, self.guard_refusals, self._detached_guard = trailing_tool_round(messages), 0, set()
                 self.view = _inflight_view(messages)
                 self.images = _Images()
                 self._seen_sys_msgs = set()
@@ -2576,12 +2833,22 @@ class Conversation:
         self._hop_dirty = False
         self._last_hop_ratio = None
         self.last_activity = time.monotonic()
+        self._prompt_seq += 1
+        pseq = self._prompt_seq
 
         def worker() -> None:
             try:
-                self.events.put((gen, "end", session.prompt(blocks, timeout=None)))
+                result = session.prompt(blocks, timeout=None)
             except Exception as exc:  # noqa: BLE001 - surfaced to the waiting create as a typed error
+                with self.lock:
+                    if self.gen != gen or self._prompt_seq != pseq:
+                        return
                 self.events.put((gen, "error", exc))
+                return
+            with self.lock:
+                if self.gen != gen or self._prompt_seq != pseq:
+                    return
+            self.events.put((gen, "end", result))
 
         self.prompt_thread = threading.Thread(target=worker, name=f"acp-prompt-{gen}", daemon=True)
         self.prompt_thread.start()
@@ -2602,7 +2869,10 @@ class Conversation:
         self.retire_reason = reason
         self.handed = []
         self._pending_prompts = []
-        self.guard, self.guard_refusals = set(), 0
+        self._prompt_seq += 1
+        self._step_detached = False
+        self._detached_cancelling = False
+        self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
         self.view = replace(self.view, live=False, handed_out=(), retired=True)
         if session is None:
             return []
@@ -2642,6 +2912,9 @@ class Conversation:
             # callback must not charge or increment the NEW session.
             if gen != self.gen:
                 refusal = "session retired"
+            elif self._detached_cancelling or self._step_detached:
+                # Late call emitted by the prompt being cancelled during detach; never execute.
+                refusal = DETACHED_BUSY_TEXT
             elif self._pending_prompts:
                 # A priming part is in flight. Refuse BEFORE self.guard: a
                 # guarded call issued twice during priming must not end the
@@ -2668,6 +2941,16 @@ class Conversation:
                 )
                 refusal = GUARD_TEXT
                 guard_loop = self.guard_refusals >= 2
+            elif self._detached_guard:
+                repeated = (call.name, canonical_args(call.arguments)) in self._detached_guard
+                self._detached_guard = set()  # strictly one-shot: one refusal at most; any other call lifts it too
+                if repeated:
+                    self._gen_output_est += (
+                        estimate_tokens(str(call.name or ""))
+                        + estimate_tokens(canonical_args(call.arguments))
+                        + estimate_tokens(DETACHED_REPEAT_TEXT)
+                    )
+                    refusal = DETACHED_REPEAT_TEXT
         if refusal:
             call.answer(refusal, is_error=True)
             if guard_loop:
@@ -2676,7 +2959,64 @@ class Conversation:
         self.last_activity = time.monotonic()
         self.events.put((gen, "call", call))
 
+    def _detach_long_calls_enabled(self) -> bool:
+        if self._detach_long_calls_override is not None:
+            return self._detach_long_calls_override
+        return _plugin_config.detach_long_calls(source_env=self._env_source)
+
+    def _detach_step(self, gen: int, call: ParkedCall) -> bool:
+        """Opt-in (issue #312): detach a handed call that outlived the parked deadline.
+
+        Cancels only the native ACP prompt and keeps session, connection, PermissionGate, and
+        TurnView alive so the finished tool result is delivered via a warm follow-up session/prompt.
+        Runs on the call's MCP HTTP thread before that request is dropped (M4 order). Returns False
+        when disabled or unable to settle cleanly so the caller fails closed to retire + cold replay.
+        """
+        if not self._detach_long_calls_enabled():
+            return False
+        with self.lock:
+            if self.closed or self.gen != gen or self.session is None or self.prompt_thread is None:
+                return False
+            if self._step_detached:
+                call.drop_connection = True
+                return True
+            if call not in self.handed:
+                return False
+            session, thread = self.session, self.prompt_thread
+            siblings = [c for c in self.handed if c is not call]
+            self._step_detached = True
+            self._detached_cancelling = True
+            self._prompt_seq += 1  # void any end/error event from the cancelled prompt
+        call.drop_connection = True
+        try:
+            session.cancel()  # before agy sees the MCP HTTP drop (M4 order)
+        except (AcpError, OSError):
+            pass
+        thread.join(timeout=self._detach_cancel_wait)
+        for sibling in siblings:
+            sibling.abandon("detached", drop_connection=True)
+        with self.lock:
+            if self.gen != gen or self.session is not session or not self._step_detached:
+                # Result already arrived and took over delivery, or session was cancelled/superseded/retired.
+                return True
+            self._detached_cancelling = False
+            alive = not (
+                thread.is_alive()
+                or getattr(session.conn, "closed", False)
+                or getattr(session.conn, "exited", False)
+            )
+            if not alive:
+                return False
+        logger.info(
+            "acp-mcp: %s call exceeded %.0fs; step detached, session kept warm",
+            call.name,
+            self.call_deadline,
+        )
+        return True
+
     def _on_deadline(self, gen: int, call: ParkedCall) -> None:  # before agy sees the isError (M4 order)
+        if self._detach_step(gen, call):
+            return
         retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
         clear_ckpt = False
         with self.lock:
@@ -3114,7 +3454,7 @@ class Conversation:
                         )
                         self._start_prompt(gen, [{"type": "text", "text": NUDGE_TEXT.format(reply=reply.strip())}])
                         continue
-                    self.guard, self.guard_refusals = set(), 0
+                    self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
                     self.view = view_after(messages, prefix_drifted=self.view.prefix_drifted)
                     if self.server is not None:
                         self.server.clear_completed()
@@ -3200,6 +3540,7 @@ class Registry:
     def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
                  max_idle_warm: int | None = None, max_failovers: int | None = None,
                  collect_window: float | None = None,
+                 detach_long_calls: bool | None = None,
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
                  resume_scope: str = ""):
@@ -3208,6 +3549,7 @@ class Registry:
         self._max_idle_warm = max_idle_warm
         self._max_failovers = max_failovers
         self._collect_window = collect_window
+        self._detach_long_calls = detach_long_calls
         self._env_source = dict(env_source) if env_source is not None else None
         self._resume_store_path = resume_store_path
         self._resume_scope = str(resume_scope or "").strip()
@@ -3225,7 +3567,8 @@ class Registry:
         if not key:
             return Conversation("", self._spawn, stateless=True,
                                 max_failovers=self._max_failovers,
-                                collect_window=self._collect_window)
+                                collect_window=self._collect_window,
+                                detach_long_calls=self._detach_long_calls)
         now = time.monotonic()
         ttl, cap = self._limits()
         with self._lock:
@@ -3247,6 +3590,7 @@ class Registry:
                 conv = Conversation(key, self._spawn, fence=conv.fence,
                                   max_failovers=self._max_failovers,
                                   collect_window=self._collect_window,
+                                  detach_long_calls=self._detach_long_calls,
                                   env_source=self._env_source,
                                   resume_store_path=self._resume_store_path,
                                   resume_scope=self._resume_scope)
@@ -3255,6 +3599,7 @@ class Registry:
                 conv = self._conversations[key] = Conversation(key, self._spawn,
                                                             max_failovers=self._max_failovers,
                                                             collect_window=self._collect_window,
+                                                            detach_long_calls=self._detach_long_calls,
                                                             env_source=self._env_source,
                                                             resume_store_path=self._resume_store_path,
                                                             resume_scope=self._resume_scope)
@@ -3276,6 +3621,7 @@ class Registry:
             stateless=True,
             max_failovers=self._max_failovers,
             collect_window=self._collect_window,
+            detach_long_calls=self._detach_long_calls,
             env_source=env_source,
         )
 
