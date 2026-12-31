@@ -197,6 +197,7 @@ Resolution precedence (strict):
 | `max_sessions_per_conn` | `int` (>=1) | `3` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN` |
 | `step_deadline_seconds` | `float` (>=1) | `300.0` | `HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS` |
 | `collect_window_seconds` (Parked-MCP only) | `float` (0..5) | `0.05` | `HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS` |
+| `detach_long_calls` (Parked-MCP only) | `bool` | `false` | `HERMES_ANTIGRAVITY_ACP_MCP_DETACH_LONG_CALLS` |
 | `initialize_timeout_seconds` | `float` (>=1) | `60.0` | `HERMES_ANTIGRAVITY_ACP_MCP_INITIALIZE_TIMEOUT_SECONDS` |
 | `discovery_ttl_seconds` | `float` (0..86400) | `600.0` | `HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS` |
 | `max_failovers` | `int` (0..2) | `1` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS` |

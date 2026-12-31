@@ -3006,6 +3006,7 @@ class Conversation:
                 or getattr(session.conn, "exited", False)
             )
             if not alive:
+                self._step_detached = False
                 return False
         logger.info(
             "acp-mcp: %s call exceeded %.0fs; step detached, session kept warm",

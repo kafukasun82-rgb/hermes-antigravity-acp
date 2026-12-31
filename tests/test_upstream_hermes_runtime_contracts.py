@@ -1118,7 +1118,7 @@ def test_needed_compaction_still_fires_with_valid_anchor_c2():
 
 
 def test_real_upstream_manifest_config_schema_parses_cleanly():
-    """Core's real ``plugins_manifest`` parser accepts our 23-key ``config_schema``."""
+    """Core's real ``plugins_manifest`` parser accepts our 24-key ``config_schema``."""
     plugins_manifest = pytest.importorskip("hermes_cli.plugins_manifest")
     if not hasattr(plugins_manifest, "parse_manifest_file") or not hasattr(
         plugins_manifest, "validate_config_schema"
@@ -1131,7 +1131,7 @@ def test_real_upstream_manifest_config_schema_parses_cleanly():
     assert manifest is not None
     if not hasattr(manifest, "config_schema"):
         pytest.skip("PluginManifest.config_schema not present in this Hermes release")
-    assert len(manifest.config_schema) == 23
+    assert len(manifest.config_schema) == 24
     assert (
         plugins_manifest.validate_config_schema(
             manifest.key,
@@ -1142,6 +1142,7 @@ def test_real_upstream_manifest_config_schema_parses_cleanly():
                 "idle_ttl_seconds": 60.0,
                 "parked_disk_resume": True,
                 "parked_resume_ttl_seconds": 86400.0,
+                "detach_long_calls": True,
                 "trace": True,
             },
         )
@@ -1172,12 +1173,13 @@ def test_real_upstream_plugin_settings_schema_round_trip(monkeypatch, tmp_path):
     try:
         rendered = fields_mod.plugin_settings_fields("model-providers/antigravity-acp", plugin_dir)
         by_key = {item["key"]: item for item in rendered}
-        assert len(by_key) == 23
+        assert len(by_key) == 24
         assert by_key["thinking_level"]["type"] == "enum"
         assert by_key["thinking_level"]["choices"] == ["auto", "low", "medium", "high", "xhigh"]
         assert by_key["trace"]["type"] == "boolean"
         assert by_key["max_idle_warm"]["type"] == "number"
         assert by_key["collect_window_seconds"]["type"] == "number"
+        assert by_key["detach_long_calls"]["type"] == "boolean"
         assert by_key["parked_disk_resume"]["type"] == "boolean"
         assert by_key["parked_resume_ttl_seconds"]["type"] == "number"
 
