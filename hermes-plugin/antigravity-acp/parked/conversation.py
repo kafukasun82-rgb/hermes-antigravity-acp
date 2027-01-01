@@ -36,6 +36,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import weakref
 import time
 import unicodedata
 from collections.abc import Callable, Mapping
@@ -3882,6 +3883,29 @@ class Conversation:
             raise self._fail(gen, "error", ProviderError(detail))
 
 
+REAPER_INTERVAL_SECONDS = 60.0  # background check cadence for idle warm children (#320)
+
+
+def _registry_reaper_loop(
+    reg_ref: weakref.ReferenceType[Registry],
+    stop_event: threading.Event,
+    interval: float,
+) -> None:
+    """Periodic daemon reaper using a weak reference so unclosed registries never leak threads."""
+    while not stop_event.wait(interval):
+        reg = reg_ref()
+        if reg is None:
+            return
+        try:
+            reaped = reg.reap_idle()
+            if reaped:
+                logger.info("acp-mcp reaper: closed %d idle conversation(s)", reaped)
+        except Exception as exc:  # noqa: BLE001 - daemon reaper must never die silently
+            logger.warning("acp-mcp reaper error: %s: %s", type(exc).__name__, exc)
+        finally:
+            del reg
+
+
 class Registry:
     """Process-global conversations keyed by the Hermes conversation key; idle ones are reaped.
 
@@ -3901,7 +3925,8 @@ class Registry:
                  warm_tool_image_prompt: bool | None = None,
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
-                 resume_scope: str = ""):
+                 resume_scope: str = "",
+                 reaper_interval: float = REAPER_INTERVAL_SECONDS):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
         self._max_idle_warm = max_idle_warm
@@ -3915,6 +3940,25 @@ class Registry:
         self._resume_scope = str(resume_scope or "").strip()
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
+        self._reaper_interval = max(0.0, float(reaper_interval))
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
+        self._reaper_finalizer = weakref.finalize(self, self._reaper_stop.set)
+
+    def _ensure_reaper_locked(self) -> None:
+        if self._reaper_interval <= 0.0:
+            return
+        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+            return
+        self._reaper_stop.clear()
+        t = threading.Thread(
+            target=_registry_reaper_loop,
+            args=(weakref.ref(self), self._reaper_stop, self._reaper_interval),
+            name="acp-idle-reaper",
+            daemon=True,
+        )
+        t.start()
+        self._reaper_thread = t
 
     def _limits(self) -> tuple[float, int]:
         ttl = self._idle_ttl if self._idle_ttl is not None else _plugin_config.resolve_float(
@@ -3971,6 +4015,7 @@ class Registry:
                                                             resume_scope=self._resume_scope)
             elif self._env_source is not None:
                 conv._env_source = dict(self._env_source)
+            self._ensure_reaper_locked()
         if reaped:
             logger.info("acp-mcp: reaping %d idle warm conversation(s) (ttl=%.0fs, max_idle_warm=%d)",
                         len(reaped), ttl, cap)
@@ -3993,8 +4038,39 @@ class Registry:
             env_source=env_source,
         )
 
+    def reap_idle(self, *, exclude_key: str | None = None, now: float | None = None) -> int:
+        """Close idle warm conversations whose age exceeds ``idle_ttl_seconds`` without racing live turns."""
+        ts = time.monotonic() if now is None else now
+        ttl, _cap = self._limits()
+        with self._lock:
+            idle_keys: list[str] = []
+            for k, conv in self._conversations.items():
+                if exclude_key is not None and k == exclude_key:
+                    continue
+                with conv.lock:
+                    reapable = (
+                        not conv.view.live
+                        and not conv.closed
+                        and not conv.handed
+                        and (ts - conv.last_used) > ttl
+                    )
+                if reapable:
+                    idle_keys.append(k)
+            reaped = [self._conversations.pop(k) for k in idle_keys]
+        for conv in reaped:
+            try:
+                conv.close()
+            except Exception as exc:  # noqa: BLE001 - keep reaping remaining entries
+                logger.warning("acp-mcp reaper close failed: %s: %s", type(exc).__name__, exc)
+        return len(reaped)
+
     def close_all(self) -> None:
+        self._reaper_stop.set()
         with self._lock:
             convs, self._conversations = list(self._conversations.values()), {}
+            reaper = self._reaper_thread
+            self._reaper_thread = None
+        if reaper is not None and reaper is not threading.current_thread():
+            reaper.join(timeout=1.0)
         for conv in convs:
             conv.close()
