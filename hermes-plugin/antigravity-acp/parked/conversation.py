@@ -811,7 +811,8 @@ def _replay_text_budget(max_bytes: int) -> int:
 def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
                   fence: str | None = None, seen_sys: set[str] | None = None,
                   max_bytes: int = MAX_REPLAY_BYTES, routing_note: str | None = None,
-                  *, out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                  *, out: dict[str, Any] | None = None,
+                  stats: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Full replay for a fresh session as ACP prompt blocks; the system band rides at the top (no append).
 
     ``fence`` wraps tool output; a conversation passes its own (random once, then stable) so successive replays share
@@ -1372,6 +1373,8 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         plain_cand = scratch._sentinel_all.sub(
             lambda m: "[image]" if m.group("img") is not None else "[audio]", raw_cand)
         final_text = _utf8_head(plain_cand, target_max)
+        if stats is not None:
+            stats["lossy"] = bool(raw_history)
         logger.warning(
             "acp-mcp replay clamped: %d -> %d UTF-8 bytes (max_bytes=%d)",
             orig_bytes, _utf8_bytes(final_text), target_max,
@@ -1401,6 +1404,10 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         f", progress {len(kept_progress)}/{len(raw_progress)} ({prog_compact_count} compacted)"
         if prog_compact_count or prog_dropped else ""
     )
+    if stats is not None:
+        stats["lossy"] = bool(raw_history) and (
+            len(kept_history) < len(raw_history) or sys_texts != system
+        )
     logger.warning(
         "acp-mcp replay trimmed: %d -> %d UTF-8 bytes (kept %d/%d history msgs%s%s)",
         orig_bytes, _utf8_bytes(final_text), len(kept_history), len(raw_history), hist_note, prog_note,
@@ -1410,6 +1417,147 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
 
 MAX_REPLAY_SEGMENTS = 16
 _UNBOUNDED = 1 << 30
+MAIN_REPLAY_TARGET_BYTES = 550_000
+_MAIN_REPLAY_PROTECT_LAST_MSGS = 12
+_MAIN_REPLAY_SLIM_TIERS: tuple[tuple[int, int, int], ...] = (
+    # Start gently so older tool results retain useful detail; tighten only until the replay fits.
+    (12_000, 8_000, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (6_000, 4_000, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (3_000, 2_000, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (1_500, 1_000, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (600, 400, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (400, 300, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (250, 160, _MAIN_REPLAY_PROTECT_LAST_MSGS),
+    (120, 100, 8),
+)
+
+
+def _has_tool_history(messages: list[dict[str, Any]]) -> bool:
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "tool" or (m.get("role") == "assistant" and m.get("tool_calls")):
+            return True
+    return False
+
+
+def _slim_messages_for_main_replay(
+    messages: list[dict[str, Any]],
+    *,
+    tool_cap: int,
+    args_cap: int,
+    protect_last: int = _MAIN_REPLAY_PROTECT_LAST_MSGS,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Slim ONLY older bulky tool results and tool_call arguments for tool-enabled cold replays.
+
+    Preserves 100% of system prompts, user messages, assistant prose replies, inline image/audio blocks,
+    and the newest ``protect_last`` messages verbatim. Returns ``(slimmed_messages, changed)``.
+    """
+    n = len(messages)
+    cutoff = max(0, n - max(0, int(protect_last)))
+    out: list[dict[str, Any]] = []
+    changed = False
+    for idx, msg in enumerate(messages):
+        if idx >= cutoff or not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        role = msg.get("role")
+        if role == "tool":
+            content = msg.get("content")
+            if isinstance(content, str) and _utf8_bytes(content) > tool_cap:
+                m2 = dict(msg)
+                m2["content"] = _trim_utf8_middle(content, tool_cap, "old tool output")
+                out.append(m2)
+                changed = True
+                continue
+            if isinstance(content, list):
+                part_changed = False
+                new_parts: list[Any] = []
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                        and _utf8_bytes(part["text"]) > tool_cap
+                    ):
+                        p2 = dict(part)
+                        p2["text"] = _trim_utf8_middle(part["text"], tool_cap, "old tool output")
+                        new_parts.append(p2)
+                        part_changed = True
+                    else:
+                        new_parts.append(part)
+                if part_changed:
+                    m2 = dict(msg)
+                    m2["content"] = new_parts
+                    out.append(m2)
+                    changed = True
+                    continue
+        elif role == "assistant" and isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
+            tc_changed = False
+            new_tcs: list[Any] = []
+            for tc in msg["tool_calls"]:
+                if not isinstance(tc, dict):
+                    new_tcs.append(tc)
+                    continue
+                fn = tc.get("function")
+                if isinstance(fn, dict):
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str) and _utf8_bytes(raw_args) > args_cap:
+                        fn2 = dict(fn)
+                        fn2["arguments"] = _trim_utf8_middle(raw_args, args_cap, "old tool args")
+                        tc2 = dict(tc)
+                        tc2["function"] = fn2
+                        new_tcs.append(tc2)
+                        tc_changed = True
+                        continue
+                new_tcs.append(tc)
+            if tc_changed:
+                m2 = dict(msg)
+                m2["tool_calls"] = new_tcs
+                out.append(m2)
+                changed = True
+                continue
+        out.append(msg)
+    return out, changed
+
+
+def _probe_has_oversized_unit(probe: dict[str, Any], cap: int, budget: int) -> bool:
+    text, tail = probe["text"], probe["tail"]
+    if _utf8_bytes(text[tail:]) > budget:
+        return True
+    points = sorted({0, *probe["cuts"], tail, len(text)})
+    for a, b in zip(points, points[1:]):
+        limit = budget if a >= tail else cap
+        if _utf8_bytes(text[a:b]) > limit:
+            return True
+    return False
+
+
+def _split_oversized_unit(unit: str, limit: int) -> list[str]:
+    """Split one rendered unit into pieces of at most ``limit`` UTF-8 bytes; joining them restores it exactly.
+
+    Cuts fall after a newline in the second half of the window when there is one, else on a character boundary.
+    """
+    out: list[str] = []
+    while _utf8_bytes(unit) > limit:
+        head = _utf8_head(unit, limit)
+        nl = head.rfind("\n")
+        if nl >= len(head) // 2:
+            head = head[: nl + 1]
+        out.append(head)
+        unit = unit[len(head) :]
+    if unit:
+        out.append(unit)
+    return out
+
+
+def _reset_media_sink(imgs: _Images) -> None:
+    imgs.items.clear()
+    imgs._index.clear()
+    imgs._sent = 0
+    imgs.aud_items.clear()
+    imgs._aud_index.clear()
+    imgs._sent_a = 0
 
 
 def _segment_header(index: int, total: int) -> str:
@@ -1421,27 +1569,107 @@ def _segment_header(index: int, total: int) -> str:
 def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None = None,
                           fence: str | None = None, seen_sys: set[str] | None = None,
                           max_bytes: int = MAX_REPLAY_BYTES,
-                          routing_note: str | None = None) -> list[list[dict[str, Any]]]:
+                          routing_note: str | None = None,
+                          slim_target_bytes: int | None = None) -> list[list[dict[str, Any]]]:
     """The prompts that carry one replay, in order: ``[render_replay(...)]`` or numbered parts.
 
     The untrimmed replay is split only between rendered units (never inside a message), so the
-    priming parts and the final one concatenate back to it byte for byte. Whatever cannot be split
-    that way — one message, the final part or the part count over budget — falls back to
-    ``render_replay`` (upstream's trimming replay, never an error) and names the reason in a
-    warning. Priming replies are discarded unread (no ACK validation) and tool calls are refused
-    while a part is in flight; a part failing propagates exactly as a single prompt would.
-    Priming parts carry text blocks only — their ``[image #n]`` markers stay unattached — while
-    the final part is the request itself and attaches its images through ``imgs`` (the session's
-    image sink), so later turns keep numbering past the replay instead of colliding with it.
-    ``imgs`` is that per-replay sink: the probe registers into it, and a fallback re-renders from
-    a reset sink so images the trimming drops leave no stale registrations behind.
+    priming parts and the final one concatenate back to it byte for byte. For bulky tool-heavy
+    replays above ``MAIN_REPLAY_TARGET_BYTES``, older tool outputs/arguments are slimmed gently
+    in tiers first while keeping system prompts, user/assistant prose, inline media, and the
+    newest messages verbatim. When a single oversized unit (such as a >180 KB system band) would
+    otherwise cause ``render_replay`` to evict conversation history or cut system text, it is
+    split across sequential priming parts instead; non-lossy fallbacks keep upstream single-prompt
+    trimming unchanged.
     """
     fence = fence or "TOOL-OUTPUT-" + secrets.token_hex(4)
     imgs = imgs if imgs is not None else _Images()
     budget = _replay_text_budget(max_bytes)
+    cap = budget - _utf8_bytes(_segment_header(MAX_REPLAY_SEGMENTS, MAX_REPLAY_SEGMENTS))
+    effective_messages = messages
     probe: dict[str, Any] = {}
-    render_replay(messages, imgs, fence, None, max_bytes=_UNBOUNDED, routing_note=routing_note, out=probe)
+    render_replay(effective_messages, imgs, fence, None, max_bytes=_UNBOUNDED, routing_note=routing_note, out=probe)
     text, tail = probe["text"], probe["tail"]
+    orig_raw_bytes = _utf8_bytes(text)
+
+    if orig_raw_bytes > budget and _has_tool_history(messages):
+        if slim_target_bytes is not None:
+            target_bytes = max(budget, int(slim_target_bytes))
+        elif max_bytes >= MAX_REPLAY_BYTES:
+            target_bytes = max(budget, MAIN_REPLAY_TARGET_BYTES)
+        else:
+            target_bytes = max(budget, budget * 3)
+
+        oversized = _probe_has_oversized_unit(probe, cap, budget)
+        ignore_oversized = False
+        if oversized:
+            t_cap, a_cap, p_last = _MAIN_REPLAY_SLIM_TIERS[-1]
+            floor_msgs, _ = _slim_messages_for_main_replay(
+                messages, tool_cap=t_cap, args_cap=a_cap, protect_last=p_last
+            )
+            floor_probe: dict[str, Any] = {}
+            render_replay(
+                floor_msgs, _Images(), fence, None, max_bytes=_UNBOUNDED,
+                routing_note=routing_note, out=floor_probe,
+            )
+            ignore_oversized = _probe_has_oversized_unit(floor_probe, cap, budget)
+            oversized = not ignore_oversized
+        if orig_raw_bytes > target_bytes or oversized:
+            best_messages = effective_messages
+            best_probe = probe
+            best_bytes = orig_raw_bytes
+            best_oversized = oversized
+            chosen_tier: tuple[int, int, int] | None = None
+            last_probe = probe
+            sink_dirty = False
+            for t_cap, a_cap, p_last in _MAIN_REPLAY_SLIM_TIERS:
+                cand_msgs, changed = _slim_messages_for_main_replay(
+                    messages, tool_cap=t_cap, args_cap=a_cap, protect_last=p_last
+                )
+                if not changed:
+                    continue
+                _reset_media_sink(imgs)
+                sink_dirty = True
+                cand_probe: dict[str, Any] = {}
+                render_replay(
+                    cand_msgs, imgs, fence, None, max_bytes=_UNBOUNDED,
+                    routing_note=routing_note, out=cand_probe,
+                )
+                last_probe = cand_probe
+                cand_bytes = _utf8_bytes(cand_probe["text"])
+                cand_oversized = not ignore_oversized and _probe_has_oversized_unit(cand_probe, cap, budget)
+                if cand_bytes < best_bytes or (best_oversized and not cand_oversized):
+                    best_messages = cand_msgs
+                    best_probe = cand_probe
+                    best_bytes = cand_bytes
+                    best_oversized = cand_oversized
+                    chosen_tier = (t_cap, a_cap, p_last)
+                if not cand_oversized and cand_bytes <= target_bytes:
+                    break
+            if chosen_tier is not None:
+                if best_probe is not last_probe:
+                    _reset_media_sink(imgs)
+                    best_probe = {}
+                    render_replay(
+                        best_messages, imgs, fence, None, max_bytes=_UNBOUNDED,
+                        routing_note=routing_note, out=best_probe,
+                    )
+                effective_messages = best_messages
+                probe = best_probe
+                text, tail = probe["text"], probe["tail"]
+                logger.info(
+                    "acp-mcp replay slimmed old tool outputs: %d -> %d UTF-8 bytes (tier=%d/%d, protect_last=%d)",
+                    orig_raw_bytes, best_bytes, chosen_tier[0], chosen_tier[1], chosen_tier[2],
+                )
+            elif sink_dirty:
+                _reset_media_sink(imgs)
+                probe = {}
+                render_replay(
+                    effective_messages, imgs, fence, None, max_bytes=_UNBOUNDED,
+                    routing_note=routing_note, out=probe,
+                )
+                text, tail = probe["text"], probe["tail"]
+
     if _utf8_bytes(text) <= budget:
         if not seen_sys:
             # Nothing preceded this replay, so the probe render IS the prompt: build its blocks
@@ -1449,20 +1677,91 @@ def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None =
             if seen_sys is not None:
                 seen_sys.update(_sys_digests(text))
             return [imgs.blocks("".join(probe["raw_pieces"]))]
-        return [render_replay(messages, imgs, fence, seen_sys, max_bytes, routing_note=routing_note)]
+        return [render_replay(effective_messages, imgs, fence, seen_sys, max_bytes, routing_note=routing_note)]
+
+    def rescue(reason: str) -> list[list[dict[str, Any]]] | None:
+        # When an oversized unit (typically a >180 KB system band) would force single-prompt trimming
+        # to evict conversation history or cut system text, split that unit across priming parts
+        # instead while trimming only an oversized final region. Non-lossy cases keep fallback().
+        if cap < 1_024 or tail <= 0:
+            return None
+        stats: dict[str, Any] = {}
+        render_replay(
+            effective_messages, _Images(), fence, None, max_bytes,
+            routing_note=routing_note, stats=stats,
+        )
+        if not stats.get("lossy"):
+            return None
+        cut_points = sorted({0, *probe["cuts"], tail, len(text)})
+        units = [text[a:b] for a, b in zip(cut_points, cut_points[1:]) if a < tail]
+        packed, cur, cur_bytes, split_units = [], "", 0, 0
+        for whole in units:
+            pieces = _split_oversized_unit(whole, cap)
+            split_units += len(pieces) > 1
+            for piece in pieces:
+                piece_bytes = _utf8_bytes(piece)
+                if cur and cur_bytes + piece_bytes > cap:
+                    packed.append(cur)
+                    cur, cur_bytes = "", 0
+                cur += piece
+                cur_bytes += piece_bytes
+        if cur:
+            packed.append(cur)
+        total = len(packed) + 1
+        if total > MAX_REPLAY_SEGMENTS:
+            return None
+        raw_prefix = "".join(probe["raw_pieces"][: len(units)])
+        raw_final = "".join(probe["raw_pieces"][len(units) :])
+        final_trimmed = _utf8_bytes(text[tail:]) > budget
+        if final_trimmed:
+            # Media is numbered in render order, so the prefix owns 1..k: forget what only the final
+            # region registered, then let the trimmed render register just the media it keeps.
+            for grp, items, index, off in (
+                ("img", imgs.items, imgs._index, imgs._offset),
+                ("aud", imgs.aud_items, imgs._aud_index, imgs._aud_offset),
+            ):
+                k = max(
+                    (
+                        int(m.group(grp)) - off
+                        for m in imgs._sentinel_all.finditer(raw_prefix)
+                        if m.group(grp) is not None
+                    ),
+                    default=0,
+                )
+                del items[k:]
+                for key in [key for key, number in index.items() if number - off > k]:
+                    del index[key]
+            valid = [m for m in effective_messages if isinstance(m, dict)]
+            start = max((i for i, m in enumerate(valid) if m.get("role") == "user"), default=0)
+            final_msgs = [m for m in valid[start:] if m.get("role") != "system"]
+            final_seen: set[str] = set()
+            final_blocks = render_replay(final_msgs, imgs, fence, final_seen, max_bytes)
+            if seen_sys is not None:
+                seen_sys.update(_sys_digests(text[:tail]))
+                seen_sys.update(final_seen)
+        else:
+            final_blocks = imgs.blocks(raw_final)
+            if seen_sys is not None:
+                seen_sys.update(_sys_digests(text))
+        logger.info(
+            "acp-mcp replay rescued: %s; history kept, %d unit(s) split, %d parts, final region %s",
+            reason, split_units, total, "trimmed" if final_trimmed else "intact",
+        )
+        return [[{"type": "text", "text": _segment_header(i, total) + chunk}]
+                for i, chunk in enumerate(packed, 1)] + [final_blocks]
 
     def fallback(reason: str) -> list[list[dict[str, Any]]]:
+        rescued = rescue(reason)
+        if rescued is not None:
+            return rescued
         logger.warning("acp-mcp segmented replay skipped: %s; falling back to the trimmed replay", reason)
         # The probe registered the untrimmed replay's images; the trimmed render must price
         # only the kept ones, so reset the sink before rendering again.
-        imgs.items.clear()
-        imgs._index.clear()
-        imgs._sent = 0
-        return [render_replay(messages, imgs, fence, seen_sys, max_bytes, routing_note=routing_note)]
+        _reset_media_sink(imgs)
+        return [render_replay(effective_messages, imgs, fence, seen_sys, max_bytes, routing_note=routing_note)]
 
     if _utf8_bytes(text[tail:]) > budget:
         return fallback(f"the final part exceeds the {budget}-byte part budget")
-    cap = budget - _utf8_bytes(_segment_header(MAX_REPLAY_SEGMENTS, MAX_REPLAY_SEGMENTS))
     points = sorted({0, *probe["cuts"], tail, len(text)})
     tail_bytes = _utf8_bytes(text[tail:])
     bodies, body, size, body_piece = [], "", 0, 0
