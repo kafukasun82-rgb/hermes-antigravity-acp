@@ -1310,10 +1310,10 @@ def test_account_usage_hook_assembles_core_types_and_policy(monkeypatch, tmp_pat
                         # used quota window ids gemini-weekly / gemini-5h (windows, not catalog models).
                         "buckets": [
                             {"id": "weekly-window", "name": "Weekly Limit Remaining", "window": "weekly",
-                             "remaining_fraction": 0.5, "reset_time": "2026-12-20T02:12:56Z",
+                             "remaining_fraction": 0.5, "reset_time": "2099-12-20T02:12:56Z",
                              "description": "refresh phrase"},
                             {"id": "five-hour-window", "name": "Five Hour Limit Remaining", "window": "5h",
-                             "remaining_fraction": 0.75, "reset_time": "2026-12-14T14:09:59Z",
+                             "remaining_fraction": 0.75, "reset_time": "2099-12-14T14:09:59Z",
                              "description": "refresh phrase"}]}]}}})
 
     monkeypatch.setattr(mod, "_spawn_usage",
@@ -1337,7 +1337,7 @@ def test_account_usage_hook_assembles_core_types_and_policy(monkeypatch, tmp_pat
     assert snap is not None
     assert snap.available is True
     assert all(isinstance(w, au.AccountUsageWindow) for w in snap.windows)
-    assert len(snap.windows) == 2
+    assert len(snap.windows) == 1
     assert snap.identity is None
     assert snap.provider and snap.source
     raw = snap.raw or {}
@@ -1384,9 +1384,9 @@ def test_account_usage_seam_multi_group_labels_distinct(monkeypatch, tmp_path):
 
     def _buckets():
         return [{"id": "weekly-window", "name": "Weekly Limit Remaining", "window": "weekly",
-                 "remaining_fraction": 0.5, "reset_time": "2026-12-20T02:12:56Z"},
+                 "remaining_fraction": 0.5, "reset_time": "2099-12-20T02:12:56Z"},
                 {"id": "five-hour-window", "name": "Five Hour Limit Remaining", "window": "5h",
-                 "remaining_fraction": 0.75, "reset_time": "2026-12-14T14:09:59Z"}]
+                 "remaining_fraction": 0.75, "reset_time": "2099-12-14T14:09:59Z"}]
 
     envelope = _json.dumps({
         "status": "SUCCESS", "conversation_id": "", "response": "legacy\trow\n",
@@ -1404,7 +1404,7 @@ def test_account_usage_seam_multi_group_labels_distinct(monkeypatch, tmp_path):
     assert prepared is not None
     labels = [w["label"] for w in prepared["windows"]]
     # window tokens first; trailing " Models" trimmed from the group segment only
-    assert labels == ["lane-a · Group A · weekly", "lane-a · Group A · 5h",
-                      "lane-a · Claude and GPT · weekly", "lane-a · Claude and GPT · 5h"]
-    assert len(set(labels)) == 4
+    assert labels == ["lane-a (Group A) 5h 75% / 7d",
+                      "lane-a (Claude and GPT) 5h 75% / 7d"]
+    assert len(set(labels)) == 2
     assert prepared["details"] == ()                # boilerplate description never rides along

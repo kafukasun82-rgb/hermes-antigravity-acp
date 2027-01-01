@@ -40,7 +40,7 @@ def _fake_envelope(frac_weekly: float = 0.8, frac_5h: float = 0.9, group: str = 
     return json.dumps({
         "status": "SUCCESS",
         "conversation_id": "",
-        "response": "x\ty\t20%\t2026-12-20T02:12:56Z\n",
+        "response": "x\ty\t20%\t2099-12-20T02:12:56Z\n",
         "usage": {"input_tokens": 0, "output_tokens": 0},
         "duration_seconds": 0,
         "num_turns": 0,
@@ -53,7 +53,7 @@ def _fake_envelope(frac_weekly: float = 0.8, frac_5h: float = 0.9, group: str = 
                 # quota window ids gemini-weekly / gemini-5h (quota windows, not catalog models).
                 "buckets": [
                     {"id": "weekly-window", "name": "Weekly Limit Remaining", "window": "weekly",
-                     "remaining_fraction": frac_weekly, "reset_time": "2026-12-20T02:12:56Z",
+                     "remaining_fraction": frac_weekly, "reset_time": "2099-12-20T02:12:56Z",
                      "description": "fully refresh in 5 days"},
                     {"id": "five-hour-window", "name": "Five Hour Limit Remaining", "window": "5h",
                      "remaining_fraction": frac_5h, "reset_time": "not-a-timestamp",
@@ -129,13 +129,11 @@ def test_multi_lane_windows_tags_and_raw_shape(tmp_path, monkeypatch):
     prepared = AAF.prepare_usage_payload(declared)
     assert prepared is not None
     labels = [w["label"] for w in prepared["windows"]]
-    assert labels == ["lane-a · Gemini · weekly", "lane-a · Gemini · 5h",
-                      "lane-b · Gemini · weekly", "lane-b · Gemini · 5h"]
+    assert labels == ["lane-a (Gemini) 5h 90% / 7d", "lane-b (Gemini) 5h 90% / 7d"]
     assert prepared["details"] == ()            # healthy fetch: no boilerplate detail rows
-    weekly = prepared["windows"][0]
-    assert weekly["used_percent"] == 20.0          # (1 - 0.8) * 100
-    assert weekly["reset_at"] is not None and weekly["reset_at"].tzinfo is timezone.utc
-    assert prepared["windows"][1]["reset_at"] is None   # malformed timestamp → honest None
+    first = prepared["windows"][0]
+    assert first["used_percent"] == 20.0        # bottleneck is 7d: (1 - 0.8) * 100
+    assert first["reset_at"] is not None            # primary reset remains structured
     assert all(w["scope"] == "model" for w in prepared["windows"])
     assert set(prepared["raw"]["lanes"]) == {"lane-a", "lane-b"}
     # raw carries ONLY command.data — never envelope identifiers or the legacy display string
@@ -150,7 +148,7 @@ def _fake_envelope_two_groups() -> str:
     def _buckets():
         return [
             {"id": "weekly-window", "name": "Weekly Limit Remaining", "window": "weekly",
-             "remaining_fraction": 0.8, "reset_time": "2026-12-20T02:12:56Z",
+             "remaining_fraction": 0.8, "reset_time": "2099-12-20T02:12:56Z",
              "description": "synthetic"},
             {"id": "five-hour-window", "name": "Five Hour Limit Remaining", "window": "5h",
              "remaining_fraction": 0.9, "reset_time": "not-a-timestamp",
@@ -182,36 +180,270 @@ def test_multi_group_same_lane_labels_stay_distinct(tmp_path, monkeypatch):
     prepared = AAF.prepare_usage_payload(declared)
     assert prepared is not None
     labels = [w["label"] for w in prepared["windows"]]
-    assert labels == ["lane-a · Group A · weekly", "lane-a · Group A · 5h",
-                      "lane-a · Group B · weekly", "lane-a · Group B · 5h"]
-    assert len(set(labels)) == 4                     # the reported duplicate-label bug, pinned
+    assert labels == ["lane-a (Group A) 5h 90% / 7d", "lane-a (Group B) 5h 90% / 7d"]
+    assert len(set(labels)) == 2                     # each group stays distinct on one line
     assert len(rec.calls) == 1                       # one lane query, both groups ride along
+
+
+def test_expired_sibling_and_primary_are_filtered_before_merge():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    def bucket(name, fraction, delta):
+        return {"window": name, "remaining_fraction": fraction,
+                "reset_time": (now + timedelta(seconds=delta)).isoformat()}
+
+    for expired, active in (("5h", "weekly"), ("weekly", "5h")):
+        row = AAF._merge_group_window(None, "Group", [bucket(expired, 0.1, -5), bucket(active, 0.8, 300)])
+        assert row["label"] == f"Group {'7d' if active == 'weekly' else active}"
+        assert row["used_percent"] == 20.0
+
+
+def test_nonfinite_fractions_are_rejected():
+    for value in (float('nan'), float('inf'), float('-inf')):
+        assert AAF._lane_windows(None, "G", {"remaining_fraction": value}) is None
+
+
+def test_cache_refetches_when_any_cached_window_resets(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    declared, _, _ = _fixture(tmp_path, lanes=(("lane-a",),))
+    clock = [100.0]
+    monkeypatch.setattr(AAF, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    parse_reset = AAF._parse_reset
+    def shifted_parse(value):
+        parsed = parse_reset(value)
+        return parsed - timedelta(seconds=clock[0] - 100) if parsed else None
+    monkeypatch.setattr(AAF, "_parse_reset", shifted_parse)
+    now = datetime.now(timezone.utc)
+    for reset_indexes in ((0,), (1,), (0, 1)):
+        clock[0] = 100.0
+        envelope = json.loads(_fake_envelope())
+        buckets = envelope["command"]["data"]["groups"][0]["buckets"]
+        for i, bucket in enumerate(buckets):
+            bucket["reset_time"] = (now + timedelta(seconds=10 if i in reset_indexes else 120)).isoformat()
+        rec = _SpawnRecorder(lambda n, env: _FakeProc(
+            0, json.dumps(envelope) if n == 1 else _fake_envelope(0.4, 0.9)))
+        monkeypatch.setattr(AAF, "_spawn_usage", rec)
+        AAF.clear_usage_cache()
+        assert AAF.prepare_usage_payload(declared) is not None
+        clock[0] += 5
+        assert AAF.prepare_usage_payload(declared) is not None
+        assert len(rec.calls) == 1
+        clock[0] += 6
+        refreshed = AAF.prepare_usage_payload(declared)
+        assert refreshed["windows"][0]["used_percent"] == 60.0
+        assert len(rec.calls) == 2  # reset, not the 90-second TTL, caused a fetch
+
+
+def test_reset_during_lane_fetch_forces_next_request_to_refetch(tmp_path, monkeypatch):
+    import datetime as datetime_module
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    real_datetime = datetime_module.datetime
+    start = real_datetime(2030, 1, 1, tzinfo=timezone.utc)
+    clock = [0.0]
+
+    class FakeDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = start + datetime_module.timedelta(seconds=clock[0])
+            if clock[0] == 0:
+                clock[0] = 2.0  # time passes after sampling the wall clock
+            return current
+
+    class SequentialExecutor:
+        def __init__(self, max_workers):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, fn, *args):
+            future = Future()
+            future.set_result(fn(*args))
+            return future
+
+    monkeypatch.setattr(datetime_module, "datetime", FakeDatetime)
+    monkeypatch.setattr(AAF, "time", SimpleNamespace(monotonic=lambda: 100.0 + clock[0]))
+    monkeypatch.setattr(AAF, "ThreadPoolExecutor", SequentialExecutor)
+    declared, _, _ = _fixture(tmp_path)
+    envelope = json.loads(_fake_envelope())
+    envelope["command"]["data"]["groups"][0]["buckets"][0]["reset_time"] = (
+        start + datetime_module.timedelta(seconds=5)).isoformat()
+
+    def respond(n, env):
+        if n == 2:
+            clock[0] = 6.0  # first lane already parsed, second lane finishes after reset
+        return _FakeProc(0, json.dumps(envelope))
+
+    rec = _SpawnRecorder(respond)
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    first = AAF.prepare_usage_payload(declared)
+    assert first["windows"][0]["reset_at"] is not None
+    assert len(rec.calls) == 2
+    assert AAF.prepare_usage_payload(declared) is not None
+    assert len(rec.calls) == 4
+
+
+def test_already_expired_vendor_windows_do_not_cause_respawn_loop(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    declared, _, _ = _fixture(tmp_path, lanes=(("lane-a",),))
+    clock = [100.0]
+    monkeypatch.setattr(AAF, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    envelope = json.loads(_fake_envelope())
+    for bucket in envelope["command"]["data"]["groups"][0]["buckets"]:
+        bucket["reset_time"] = "2000-01-01T00:00:00Z"
+    rec = _SpawnRecorder(lambda n, env: _FakeProc(0, json.dumps(envelope)))
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload(declared)["windows"] == []
+    clock[0] += 1
+    assert AAF.prepare_usage_payload(declared)["windows"] == []
+    assert len(rec.calls) == 1
+    clock[0] += AAF.USAGE_CACHE_TTL_S
+    assert AAF.prepare_usage_payload(declared)["windows"] == []
+    assert len(rec.calls) == 2
+
+
+def test_reset_refetch_failure_remains_silent_and_retries(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    declared, _, _ = _fixture(tmp_path, lanes=(("lane-a",),))
+    clock = [100.0]
+    monkeypatch.setattr(AAF, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    envelope = json.loads(_fake_envelope())
+    envelope["command"]["data"]["groups"][0]["buckets"][0]["reset_time"] = (
+        datetime.now(timezone.utc) + timedelta(seconds=10)).isoformat()
+    rec = _SpawnRecorder(lambda n, env: _FakeProc(1) if n == 2 else _FakeProc(0, json.dumps(envelope)))
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    assert AAF.prepare_usage_payload(declared) is not None
+    clock[0] += 11
+    assert AAF.prepare_usage_payload(declared) is None
+    assert AAF.prepare_usage_payload(declared) is not None
+    assert len(rec.calls) == 3
+
+
+def test_inline_percentage_uses_desktop_half_up_rounding():
+    row = AAF._merge_group_window(None, "G", [
+        {"window": "5h", "remaining_fraction": 0.005},
+        {"window": "1d", "remaining_fraction": 0.001},
+    ])
+    assert row is not None
+    assert "5h 1%" in row["label"]
+
+
+def test_weekly_rounding_zero_and_missing_reset():
+    for fraction, hidden in ((0.0049, True), (0.005, False), (0.0051, False)):
+        row = AAF._merge_group_window(None, "G", [
+            {"window": "weekly", "remaining_fraction": fraction},
+            {"window": "5h", "remaining_fraction": 0.8},
+        ])
+        assert ("5h" not in row["label"]) == hidden
+        assert row["reset_at"] is None
 
 
 def test_lane_window_label_combination_matrix():
     b = {"name": "N", "remaining_fraction": 0.5}
-    assert AAF._lane_windows("lane-a", "Group A", b)["label"] == "lane-a · Group A · N"   # combined
-    assert AAF._lane_windows("lane-a", "", b)["label"] == "lane-a · N"                     # group absent
-    assert AAF._lane_windows(None, "Group B", b)["label"] == "Group B · N"                 # single lane
-    assert AAF._lane_windows(None, "", b)["label"] == "N"                                  # bare name
+    assert AAF._lane_windows("lane-a", "Group A", b)["label"] == "lane-a (Group A) N"   # combined
+    assert AAF._lane_windows("lane-a", "", b)["label"] == "lane-a N"                    # group absent
+    assert AAF._lane_windows(None, "Group B", b)["label"] == "Group B N"                # single lane
+    assert AAF._lane_windows(None, "", b)["label"] == "N"                               # bare name
 
 
 def test_lane_window_display_prefers_window_token():
     base = {"remaining_fraction": 0.5}
-    assert AAF._lane_windows("lane-a", "Group A", {**base, "window": "5h", "name": "N"})["label"] == "lane-a · Group A · 5h"   # window wins
-    assert AAF._lane_windows("lane-a", "Group A", {"name": "N", **base})["label"] == "lane-a · Group A · N"                    # name fallback
-    assert AAF._lane_windows("lane-a", "Group A", {"id": "lim-1", **base})["label"] == "lane-a · Group A · lim-1"              # id fallback
-    assert AAF._lane_windows("lane-a", "Group A", {**base})["label"] == "lane-a · Group A · limit"                             # last resort
-    assert AAF._lane_windows(None, "", {"window": "  ", "name": "N", **base})["label"] == "N"                                  # blank window → name
+    assert AAF._lane_windows("lane-a", "Group A", {**base, "window": "5h", "name": "N"})["label"] == "lane-a (Group A) 5h"   # window wins
+    assert AAF._lane_windows("lane-a", "Group A", {**base, "window": "weekly", "name": "N"})["label"] == "lane-a (Group A) 7d"  # weekly → 7d
+    assert AAF._lane_windows("lane-a", "Group A", {"name": "N", **base})["label"] == "lane-a (Group A) N"                    # name fallback
+    assert AAF._lane_windows("lane-a", "Group A", {"id": "lim-1", **base})["label"] == "lane-a (Group A) lim-1"              # id fallback
+    assert AAF._lane_windows("lane-a", "Group A", {**base})["label"] == "lane-a (Group A) limit"                             # last resort
+    assert AAF._lane_windows(None, "", {"window": "  ", "name": "N", **base})["label"] == "N"                                # blank window → name
 
 
 def test_group_label_trims_models_suffix():
     b = {"name": "N", "remaining_fraction": 0.5}
-    assert AAF._lane_windows(None, "Gemini Models", b)["label"] == "Gemini · N"              # suffix trimmed
-    assert AAF._lane_windows(None, "Claude and GPT models", b)["label"] == "Claude and GPT · N"  # case-insensitive
-    assert AAF._lane_windows("lane-a", "GEMINI MODELS", b)["label"] == "lane-a · GEMINI · N"   # mid-label kept
-    assert AAF._lane_windows(None, "models", b)["label"] == "models · N"                      # empty result keeps original
-    assert AAF._short_group("Group A") == "Group A"                                           # no suffix untouched
+    assert AAF._lane_windows(None, "Gemini Models", b)["label"] == "Gemini N"              # suffix trimmed
+    assert AAF._lane_windows(None, "Claude and GPT models", b)["label"] == "Claude and GPT N"  # case-insensitive, vendor group kept verbatim
+    assert AAF._lane_windows("lane-a", "GEMINI MODELS", b)["label"] == "lane-a (GEMINI) N"   # mid-label kept
+    assert AAF._lane_windows(None, "models", b)["label"] == "models N"                      # empty result keeps original
+    assert AAF._short_group("Group A") == "Group A"                                         # no suffix untouched
+
+
+def test_primary_reset_preserved_and_5h_hidden_when_7d_exhausted(tmp_path, monkeypatch):
+    declared, _homes, _cli = _fixture(tmp_path, lanes=(("lane-a",),))
+    # Gemini 7d is exhausted (0.0) → 5h hidden and 7d keeps reset_at.
+    # Claude and GPT 7d has quota left (0.5) → single merged row with 5h inline and primary reset_at retained.
+    # Group C has tighter 5h (12% left vs 7d 60% left) → 5h becomes bottleneck at end.
+    envelope = json.dumps({
+        "status": "SUCCESS",
+        "command": {"name": "usage", "data": {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "weekly", "window": "weekly", "remaining_fraction": 0.0,
+                         "reset_time": "2099-12-20T02:12:56Z"},
+                        {"id": "five-hour", "window": "5h", "remaining_fraction": 0.73,
+                         "reset_time": "2099-12-20T09:36:00Z"},
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {"id": "weekly", "window": "weekly", "remaining_fraction": 0.5,
+                         "reset_time": "2099-12-24T02:12:56Z"},
+                        {"id": "five-hour", "window": "5h", "remaining_fraction": 1.0,
+                         "reset_time": "2099-12-20T09:36:00Z"},
+                    ],
+                },
+                {
+                    "name": "Group C",
+                    "buckets": [
+                        {"id": "weekly", "window": "weekly", "remaining_fraction": 0.6,
+                         "reset_time": "2099-12-24T02:12:56Z"},
+                        {"id": "five-hour", "window": "5h", "remaining_fraction": 0.12,
+                         "reset_time": "2099-12-20T09:36:00Z"},
+                    ],
+                },
+            ],
+        }},
+    })
+    rec = _SpawnRecorder(lambda n, env: _FakeProc(0, envelope))
+    monkeypatch.setattr(AAF, "_spawn_usage", rec)
+    AAF.clear_usage_cache()
+    prepared = AAF.prepare_usage_payload(declared)
+    assert prepared is not None
+    assert [w["label"] for w in prepared["windows"]] == [
+        "lane-a (Gemini) 7d",
+        "lane-a (Claude and GPT) 5h 100% / 7d",
+        "lane-a (Group C) 7d 60% / 5h",
+    ]
+    assert prepared["windows"][0]["used_percent"] == 100.0
+    assert prepared["windows"][0]["reset_at"] is not None
+    assert prepared["windows"][0]["reset_at"].tzinfo is timezone.utc
+    assert prepared["windows"][1]["used_percent"] == 50.0
+    assert prepared["windows"][1]["reset_at"] == AAF._parse_reset("2099-12-24T02:12:56Z")
+    assert prepared["windows"][2]["used_percent"] == 88.0
+    assert prepared["windows"][2]["reset_at"] == AAF._parse_reset("2099-12-20T09:36:00Z")
+    # A near-zero reading and a non-exhausted reading both preserve their actual reset time.
+    near_zero = AAF._lane_windows("lane-a", "Gemini", {
+        "window": "weekly", "remaining_fraction": 0.0042, "reset_time": "2099-12-20T02:12:56Z",
+    })
+    assert near_zero is not None and near_zero["reset_at"] is not None
+    one_pct = AAF._lane_windows("lane-a", "Gemini", {
+        "window": "weekly", "remaining_fraction": 0.005, "reset_time": "2099-12-20T02:12:56Z",
+    })
+    assert one_pct is not None and one_pct["reset_at"] is not None
 
 
 def test_partial_failure_renders_successful_lanes_only(tmp_path, monkeypatch):
@@ -316,7 +548,7 @@ def test_single_account_uses_only_active_profile_managed_isolated_home(tmp_path,
     assert env["HERMES_HOME"] == str(profile_home)  # …declared profile, not ambient
     assert not any(k.startswith("ACP_MUX_") for k in env)
     assert prepared["raw"]["groups"][0]["name"] == "Gemini Models"
-    assert prepared["windows"][0]["label"].startswith("Gemini · ")
+    assert prepared["windows"][0]["label"].startswith("Gemini ")
 
 
 def test_ambient_launch_pins_are_never_used(tmp_path, monkeypatch):
@@ -385,7 +617,11 @@ def test_lane_env_replica_pins(tmp_path, monkeypatch):
 
 
 def test_ttl_cache_serves_without_respawning(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
     declared, _homes, _cli = _fixture(tmp_path)
+    clock = [100.0]
+    monkeypatch.setattr(AAF, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     rec = _SpawnRecorder(_default_responder)
     monkeypatch.setattr(AAF, "_spawn_usage", rec)
     AAF.clear_usage_cache()
@@ -395,15 +631,9 @@ def test_ttl_cache_serves_without_respawning(tmp_path, monkeypatch):
     third = AAF.prepare_usage_payload(declared)     # …and none while the TTL window holds
     assert len(rec.calls) == 2
     assert first is not None and second is not None and third is not None
-    # expiry semantics: the window is fixed at STORE time, so re-window short before respawning
-    monkeypatch.setattr(AAF, "USAGE_CACHE_TTL_S", 0.05)
-    import time as _time
-    AAF.clear_usage_cache()
+    clock[0] += AAF.USAGE_CACHE_TTL_S               # fixed at store time
     AAF.prepare_usage_payload(declared)
     assert len(rec.calls) == 4
-    _time.sleep(0.12)                               # short window elapses → next read re-spawns
-    AAF.prepare_usage_payload(declared)
-    assert len(rec.calls) == 6
 
 
 def test_lane_tag_sanitization_and_dedupe():
@@ -424,8 +654,8 @@ def test_used_percent_clamp_and_reset_variants():
     assert w["used_percent"] == 100.0                                    # clamp both ways
     w = AAF._lane_windows(None, "G", {"name": "N", "remaining_fraction": True})
     assert w is None                                                     # bool rejected
-    assert AAF._parse_reset("2026-12-20T02:12:56+00:00").tzinfo is timezone.utc
-    naive = AAF._parse_reset("2026-12-20T02:12:56")
+    assert AAF._parse_reset("2099-12-20T02:12:56+00:00").tzinfo is timezone.utc
+    naive = AAF._parse_reset("2099-12-20T02:12:56")
     assert naive.tzinfo is timezone.utc                                  # naive → UTC aware
     assert AAF._parse_reset("") is None and AAF._parse_reset(None) is None
 
