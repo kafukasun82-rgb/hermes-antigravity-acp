@@ -675,6 +675,27 @@ def warm_tool_text_prompt(
     )
 
 
+WARM_TOOL_IMAGE_PROMPT_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_WARM_TOOL_IMAGE_PROMPT"
+
+
+def warm_tool_image_prompt(
+    *,
+    default: bool = False,
+    source_env: Mapping[str, str] | None = None,
+) -> bool:
+    """Opt-in (default off, issue #311 Stage 2): deliver MCP tool images via warm follow-up prompt.
+
+    Resolved via ``HERMES_ANTIGRAVITY_ACP_MCP_WARM_TOOL_IMAGE_PROMPT`` (``"1"`` enables)
+    > ``config.yaml`` ``warm_tool_image_prompt`` > ``default`` (``False``).
+    """
+    return resolve_bool_flag(
+        "warm_tool_image_prompt",
+        WARM_TOOL_IMAGE_PROMPT_ENV,
+        default=default,
+        source_env=source_env,
+    )
+
+
 def collapse_effort_models() -> bool:
     """Opt-out (default on, issue #185): present ``<base>-<level>`` sibling model ids as one ``<base>`` row.
 

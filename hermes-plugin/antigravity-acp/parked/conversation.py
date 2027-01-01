@@ -1636,13 +1636,33 @@ def _split_utf8_text(text: str, limit: int) -> list[str]:
     return out
 
 
-def _tool_text_stub(text_bytes: int) -> str:
-    """Compact MCP reply stub telling the model the full >10 KB output arrives in the next user message."""
+def _tool_held_stub(text_bytes: int = 0, image_count: int = 0) -> str:
+    """Compact MCP reply stub telling the model deferred text and/or images arrive in the next user message."""
+    if image_count > 0 and text_bytes > 0:
+        noun = "1 image" if image_count == 1 else f"{image_count} images"
+        return (
+            f"[Call succeeded. Not attached here: {noun} and the full text output ({text_bytes} bytes) of this result. "
+            "They arrive in the next user message, as soon as this batch of tool calls is finished. "
+            "Do not repeat the call and do not describe or judge its output before that.]"
+        )
+    if image_count > 0:
+        noun = "1 image" if image_count == 1 else f"{image_count} images"
+        verb = "It arrives" if image_count == 1 else "They arrive"
+        return (
+            f"[Call succeeded. Not attached here: {noun} from this result. "
+            f"{verb} in the next user message, as soon as this batch of tool calls is finished. "
+            "Do not repeat the call and do not describe or judge the visual content before that.]"
+        )
     return (
         f"[Call succeeded. Not attached here: the full text output ({text_bytes} bytes) of this result. "
         "It arrives in the next user message, as soon as this batch of tool calls is finished. "
         "Do not repeat the call and do not describe or judge its output before that.]"
     )
+
+
+def _tool_text_stub(text_bytes: int) -> str:
+    """Compact MCP reply stub telling the model the full >10 KB output arrives in the next user message."""
+    return _tool_held_stub(text_bytes=text_bytes, image_count=0)
 
 
 def _render_held_prompts(
@@ -1653,7 +1673,9 @@ def _render_held_prompts(
     preamble: str = "",
 ) -> list[list[dict[str, Any]]]:
     """Format held/detached tool outputs (text + native image blocks) into one or more warm ``session/prompt`` payloads."""
-    units: list[tuple[str, int, int]] = []  # (sentinel text, utf8 bytes, base64 chars; 0 = text-only)
+    # Register images per chunk (not up front) so multi-chunk image batches exceeding MAX_PROMPT_IMAGES
+    # attach every image across sequential prompts without triggering _Images.blocks()'s newest-N skip.
+    units: list[tuple[str, tuple[str, str] | None, int, int]] = []  # (text/header, (mime,b64)|None, utf8 bytes, b64 chars)
     for label, text_out, img_items in items:
         body = text_out if text_out else ("(no output)" if not img_items else "")
         if body:
@@ -1662,34 +1684,42 @@ def _render_held_prompts(
             for idx, piece in enumerate(pieces, 1):
                 suffix = f" (piece {idx} of {len(pieces)})" if len(pieces) > 1 else ""
                 unit = f"[Text output of {label}{suffix}]\n<<<{fence}\n{piece}\n{fence}>>>"
-                units.append((unit, _utf8_bytes(unit), 0))
+                units.append((unit, None, _utf8_bytes(unit), 0))
         for idx, (mime, data) in enumerate(img_items, 1):
             suffix = f" (image {idx} of {len(img_items)})" if len(img_items) > 1 else ""
-            unit = f"[Image from {label}{suffix}]\n{imgs.image_sentinel(mime, data)}"
-            units.append((unit, _utf8_bytes(unit), max(1, len(data))))
+            header = f"[Image from {label}{suffix}]"
+            units.append((header, (mime, data), _utf8_bytes(header) + 32, max(1, len(data))))
     if not units:
-        units.append(("(no output)", len("(no output)"), 0))
-    chunks: list[list[str]] = [[]]
+        units.append(("(no output)", None, len("(no output)"), 0))
+    chunks: list[list[tuple[str, tuple[str, str] | None]]] = [[]]
     n_img = text_bytes = img_chars = 0
-    for unit, unit_bytes, chars in units:
+    for text_or_header, img_pair, unit_bytes, chars in units:
+        is_img = img_pair is not None
         if chunks[-1] and (
-            n_img + bool(chars) > MAX_PROMPT_IMAGES
+            n_img + int(is_img) > MAX_PROMPT_IMAGES
             or img_chars + chars > MAX_DETACHED_IMAGE_PROMPT_CHARS
             or text_bytes + unit_bytes > MAX_REPLAY_BYTES - 8_192
         ):
             chunks.append([])
             n_img = text_bytes = img_chars = 0
-        chunks[-1].append(unit)
-        n_img += bool(chars)
+        chunks[-1].append((text_or_header, img_pair))
+        n_img += int(is_img)
         text_bytes += unit_bytes
         img_chars += chars
     total = len(chunks)
     prompts: list[list[dict[str, Any]]] = []
     for index, chunk in enumerate(chunks, 1):
         part = f" (part {index}/{total})" if total > 1 else ""
+        rendered_units: list[str] = []
+        for text_or_header, img_pair in chunk:
+            if img_pair is not None:
+                mime, data = img_pair
+                rendered_units.append(f"{text_or_header}\n{imgs.image_sentinel(mime, data)}")
+            else:
+                rendered_units.append(text_or_header)
         lines = [
             f"Output of the tool calls above{part}, each item under the call it came from:",
-            *chunk,
+            *rendered_units,
         ]
         if preamble:
             lines.insert(0, preamble)
@@ -1721,6 +1751,7 @@ class Conversation:
                  detach_long_calls: bool | None = None,
                  detach_cancel_wait: float = DETACH_CANCEL_WAIT_SECONDS,
                  warm_tool_text_prompt: bool | None = None,
+                 warm_tool_image_prompt: bool | None = None,
                  tool_text_settle: float = TOOL_TEXT_SETTLE_SECONDS,
                  max_failovers: int | None = None, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
@@ -1752,6 +1783,9 @@ class Conversation:
         self._detach_cancel_wait = max(0.05, float(detach_cancel_wait))
         self._warm_tool_text_prompt_override: bool | None = (
             bool(warm_tool_text_prompt) if warm_tool_text_prompt is not None else None
+        )
+        self._warm_tool_image_prompt_override: bool | None = (
+            bool(warm_tool_image_prompt) if warm_tool_image_prompt is not None else None
         )
         self._tool_text_settle = max(0.0, float(tool_text_settle))
         self.terminal_tools = frozenset(terminal_tools)
@@ -2032,8 +2066,11 @@ class Conversation:
                     or any(images(m.get("content")) for m in decision.steer_messages or ())
                 )
                 and not (
-                    self._step_detached
-                    and bool(getattr(getattr(self.session, "conn", None), "supports_images", False))
+                    bool(getattr(getattr(self.session, "conn", None), "supports_images", False))
+                    and (
+                        self._step_detached
+                        or (self._warm_tool_image_prompt_enabled() and self.prompt_thread is not None)
+                    )
                 )
             ):
                 # Issue #304: agy 1.6.4 offloads MCP ImageContent above ~10 KB to
@@ -2041,7 +2078,8 @@ class Conversation:
                 # model as a text placeholder. Replay instead: the image rides
                 # ACP session/prompt as a native block. Text-only turns keep
                 # the fast resume_held path. When a long call was already detached
-                # on an image-capable connection (issue #312), the warm follow-up
+                # (issue #312) or opt-in warm_tool_image_prompt is enabled (issue
+                # #311 Stage 2) on an image-capable connection, the warm follow-up
                 # session/prompt delivers those images as native blocks directly.
                 # _retire() clears self.handed on the replay branch below.
                 decision.kind, why = "replay", "tool-result image replay"
@@ -2103,6 +2141,12 @@ class Conversation:
                     and self._warm_tool_text_prompt_enabled()
                     and self.prompt_thread is not None
                 )
+                hold_images = (
+                    not detached
+                    and self._warm_tool_image_prompt_enabled()
+                    and self.prompt_thread is not None
+                    and bool(getattr(getattr(self.session, "conn", None), "supports_images", False))
+                )
                 for idx, call in enumerate(self.handed):
                     answer_text, answer_images = tool_answer(
                         decision.tool_results.get(call.id, ""), self._seen_sys_msgs
@@ -2128,22 +2172,43 @@ class Conversation:
                         )
                         continue
                     answer_text = answer_text or ""
-                    if hold_long_text and _utf8_bytes(answer_text) > TOOL_TEXT_INLINE_BYTES:
-                        # Issue #311 Stage 1: unified CLI silently truncates MCP text results above
-                        # 10,240 bytes. Answer with a compact pointer stub so sequential sibling
-                        # calls in this step can finish; _await() delivers the full fenced text via
-                        # a warm follow-up session/prompt once the settle window expires.
-                        self._held_tool_outputs.append((_detached_call_label(call), answer_text, []))
+                    answer_images = list(answer_images or ())
+                    text_bytes = _utf8_bytes(answer_text)
+                    defer_text = hold_long_text and text_bytes > TOOL_TEXT_INLINE_BYTES
+                    defer_images = hold_images and bool(answer_images)
+                    if defer_images and not defer_text and answer_text and text_bytes + 256 > TOOL_TEXT_INLINE_BYTES:
+                        # Appending the image pointer stub would push a near-10 KB text reply over the
+                        # unified CLI's 10,240-byte MCP truncation cap; defer both together cleanly.
+                        defer_text = True
+                    if defer_text or defer_images:
+                        # Issue #311 (Stage 1 >10 KB text, Stage 2 inline images): answer the parked MCP
+                        # call with a compact pointer stub so sequential sibling calls in this step can
+                        # finish; _await() delivers the deferred text/images via warm session/prompt.
+                        self._held_tool_outputs.append(
+                            (
+                                _detached_call_label(call),
+                                answer_text if defer_text else "",
+                                answer_images if defer_images else [],
+                            )
+                        )
                         self._held_call_sigs.add((call.name, canonical_args(call.arguments)))
-                        answer_text = _tool_text_stub(_utf8_bytes(answer_text))
-                    # The tool result (text AND images) enters the server
-                    # context here; _start_prompt is not called on this
-                    # branch, so images must be priced at this point too
-                    # (round-2 review P1). Held long text is priced when
-                    # _start_prompt delivers the warm follow-up prompt.
+                        stub = _tool_held_stub(
+                            text_bytes=text_bytes if defer_text else 0,
+                            image_count=len(answer_images) if defer_images else 0,
+                        )
+                        answer_text = (
+                            stub
+                            if defer_text
+                            else (f"{answer_text}\n\n{stub}" if answer_text else stub)
+                        )
+                        if defer_images:
+                            answer_images = []
+                    # The inline MCP reply enters the server context here; _start_prompt is not
+                    # called on this branch, so inline text/images are priced here while deferred
+                    # text/images are priced when _start_prompt delivers the warm follow-up prompt.
                     self._sent_est += (
                         estimate_tokens(answer_text)
-                        + image_estimate_tokens(len(answer_images or ()))
+                        + image_estimate_tokens(len(answer_images))
                     )
                     call.answer(answer_text, answer_images)
                 self.handed = []
@@ -2430,18 +2495,23 @@ class Conversation:
                 # cleanly while PermissionGate and _turn_tool_activity remain intact.
                 self._start_prompt(gen, prompts[0])
                 logger.info(
-                    "acp-mcp: delivered %d long text tool output(s) (%d bytes) via %d warm session/prompt(s)",
+                    "acp-mcp: delivered %d held tool output(s) (%d bytes text, %d image(s)) via %d warm session/prompt(s)",
                     len(held),
                     sum(_utf8_bytes(text) for _, text, _ in held),
+                    sum(len(imgs_item) for _, _, imgs_item in held),
                     len(prompts),
                 )
             else:
+                has_held_images = any(imgs_item for _, _, imgs_item in self._held_tool_outputs)
                 logger.warning(
-                    "acp-mcp: warm long-text handoff degraded (thread_stuck=%s conn_dead=%s); replaying instead",
+                    "acp-mcp: warm held-output handoff degraded (thread_stuck=%s conn_dead=%s images=%s); replaying instead",
                     thread_stuck,
                     conn_dead,
+                    has_held_images,
                 )
-                pending_usage = self._retire("warm_tool_text_handoff_failed")
+                pending_usage = self._retire(
+                    "warm_tool_image_handoff_failed" if has_held_images else "warm_tool_text_handoff_failed"
+                )
                 fallback_gen = self.gen
                 self.nudged = False
                 self._turn_tool_activity = False
@@ -3197,6 +3267,11 @@ class Conversation:
             return self._warm_tool_text_prompt_override
         return _plugin_config.warm_tool_text_prompt(source_env=self._env_source)
 
+    def _warm_tool_image_prompt_enabled(self) -> bool:
+        if self._warm_tool_image_prompt_override is not None:
+            return self._warm_tool_image_prompt_override
+        return _plugin_config.warm_tool_image_prompt(source_env=self._env_source)
+
     def _detach_step(self, gen: int, call: ParkedCall) -> bool:
         """Opt-in (issue #312): detach a handed call that outlived the parked deadline.
 
@@ -3823,6 +3898,7 @@ class Registry:
                  collect_window: float | None = None,
                  detach_long_calls: bool | None = None,
                  warm_tool_text_prompt: bool | None = None,
+                 warm_tool_image_prompt: bool | None = None,
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
                  resume_scope: str = ""):
@@ -3833,6 +3909,7 @@ class Registry:
         self._collect_window = collect_window
         self._detach_long_calls = detach_long_calls
         self._warm_tool_text_prompt = warm_tool_text_prompt
+        self._warm_tool_image_prompt = warm_tool_image_prompt
         self._env_source = dict(env_source) if env_source is not None else None
         self._resume_store_path = resume_store_path
         self._resume_scope = str(resume_scope or "").strip()
@@ -3852,7 +3929,8 @@ class Registry:
                                 max_failovers=self._max_failovers,
                                 collect_window=self._collect_window,
                                 detach_long_calls=self._detach_long_calls,
-                                warm_tool_text_prompt=self._warm_tool_text_prompt)
+                                warm_tool_text_prompt=self._warm_tool_text_prompt,
+                                warm_tool_image_prompt=self._warm_tool_image_prompt)
         now = time.monotonic()
         ttl, cap = self._limits()
         with self._lock:
@@ -3876,6 +3954,7 @@ class Registry:
                                   collect_window=self._collect_window,
                                   detach_long_calls=self._detach_long_calls,
                                   warm_tool_text_prompt=self._warm_tool_text_prompt,
+                                  warm_tool_image_prompt=self._warm_tool_image_prompt,
                                   env_source=self._env_source,
                                   resume_store_path=self._resume_store_path,
                                   resume_scope=self._resume_scope)
@@ -3886,6 +3965,7 @@ class Registry:
                                                             collect_window=self._collect_window,
                                                             detach_long_calls=self._detach_long_calls,
                                                             warm_tool_text_prompt=self._warm_tool_text_prompt,
+                                                            warm_tool_image_prompt=self._warm_tool_image_prompt,
                                                             env_source=self._env_source,
                                                             resume_store_path=self._resume_store_path,
                                                             resume_scope=self._resume_scope)
@@ -3909,6 +3989,7 @@ class Registry:
             collect_window=self._collect_window,
             detach_long_calls=self._detach_long_calls,
             warm_tool_text_prompt=self._warm_tool_text_prompt,
+            warm_tool_image_prompt=self._warm_tool_image_prompt,
             env_source=env_source,
         )
 
