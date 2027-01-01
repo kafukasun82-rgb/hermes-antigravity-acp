@@ -74,7 +74,12 @@ config_schema:
     type: bool
     default: false
     label: "Parked: detach long-running tool calls"
-    description: "Opt-in (default off): when a handed Parked-MCP tool call outlives the 170s parked deadline, cancel only the native ACP prompt and keep the warm session/connection alive so the completed result is delivered via a warm follow-up session/prompt instead of retiring and cold-replaying. Fails closed back to retire + cold replay if cancel does not settle or the connection drops. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_DETACH_LONG_CALLS=1." 
+    description: "Opt-in (default off): when a handed Parked-MCP tool call outlives the 170s parked deadline, cancel only the native ACP prompt and keep the warm session/connection alive so the completed result is delivered via a warm follow-up session/prompt instead of retiring and cold-replaying. Fails closed back to retire + cold replay if cancel does not settle or the connection drops. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_DETACH_LONG_CALLS=1."
+  warm_tool_text_prompt:
+    type: bool
+    default: false
+    label: "Parked: warm follow-up for >10 KB tool text"
+    description: "Opt-in (default off): when a Parked-MCP text tool result exceeds 10,000 UTF-8 bytes (above the unified CLI's 10,240-byte MCP truncation cap), answer the MCP call with a compact stub, wait for any sequential sibling tool calls to settle, then deliver the full fenced text via a warm follow-up session/prompt on the same session. Fails closed back to retire + cold replay if cancel does not settle or the connection drops. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_WARM_TOOL_TEXT_PROMPT=1."
   initialize_timeout_seconds:
     type: float
     default: 60.0

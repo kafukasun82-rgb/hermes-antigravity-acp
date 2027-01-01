@@ -1584,9 +1584,15 @@ def _inflight_view(messages: list[dict[str, Any]]) -> TurnView:
 
 
 DETACH_CANCEL_WAIT_SECONDS = 8.0  # parked call deadline is 170 s; unified CLI MCP limit is 180 s
+TOOL_TEXT_INLINE_BYTES = 10_000  # unified CLI silently cuts MCP text results above 10,240 bytes
+TOOL_TEXT_SETTLE_SECONDS = 0.5  # settle window to gather sequential sibling tools/call before cancel
 DETACHED_TEXT_PART_BYTES = 150_000
 MAX_DETACHED_TEXT_BYTES = 900_000
 MAX_DETACHED_IMAGE_PROMPT_CHARS = 16_000_000
+HELD_HANDOFF_BUSY_TEXT = (
+    "not executed: the full output of the previous tool call is arriving in the next message; "
+    "wait for it before calling tools again"
+)
 DETACHED_BUSY_TEXT = (
     "not executed: this prompt is being cancelled after a long-running tool call was detached; "
     "wait for the next message with the completed tool result"
@@ -1630,12 +1636,23 @@ def _split_utf8_text(text: str, limit: int) -> list[str]:
     return out
 
 
-def _render_detached_prompts(
+def _tool_text_stub(text_bytes: int) -> str:
+    """Compact MCP reply stub telling the model the full >10 KB output arrives in the next user message."""
+    return (
+        f"[Call succeeded. Not attached here: the full text output ({text_bytes} bytes) of this result. "
+        "It arrives in the next user message, as soon as this batch of tool calls is finished. "
+        "Do not repeat the call and do not describe or judge its output before that.]"
+    )
+
+
+def _render_held_prompts(
     items: list[tuple[str, str, list[tuple[str, str]]]],
     imgs: _Images,
     fence: str,
+    *,
+    preamble: str = "",
 ) -> list[list[dict[str, Any]]]:
-    """Format detached tool outputs (text + native image blocks) into one or more warm ``session/prompt`` payloads."""
+    """Format held/detached tool outputs (text + native image blocks) into one or more warm ``session/prompt`` payloads."""
     units: list[tuple[str, int, int]] = []  # (sentinel text, utf8 bytes, base64 chars; 0 = text-only)
     for label, text_out, img_items in items:
         body = text_out if text_out else ("(no output)" if not img_items else "")
@@ -1671,10 +1688,11 @@ def _render_detached_prompts(
     for index, chunk in enumerate(chunks, 1):
         part = f" (part {index}/{total})" if total > 1 else ""
         lines = [
-            DETACHED_PREAMBLE,
             f"Output of the tool calls above{part}, each item under the call it came from:",
             *chunk,
         ]
+        if preamble:
+            lines.insert(0, preamble)
         if index < total:
             lines.append("More follows. Do not act on it yet and do not call tools.\nReply with exactly: ACK")
         else:
@@ -1687,6 +1705,14 @@ def _render_detached_prompts(
     return prompts
 
 
+def _render_detached_prompts(
+    items: list[tuple[str, str, list[tuple[str, str]]]],
+    imgs: _Images,
+    fence: str,
+) -> list[list[dict[str, Any]]]:
+    return _render_held_prompts(items, imgs, fence, preamble=DETACHED_PREAMBLE)
+
+
 class Conversation:
     def __init__(self, key: str, spawn: Callable[..., AcpConnection], *, stateless: bool = False,
                  step_deadline: float | None = None, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
@@ -1694,6 +1720,8 @@ class Conversation:
                  collect_window: float | None = None,
                  detach_long_calls: bool | None = None,
                  detach_cancel_wait: float = DETACH_CANCEL_WAIT_SECONDS,
+                 warm_tool_text_prompt: bool | None = None,
+                 tool_text_settle: float = TOOL_TEXT_SETTLE_SECONDS,
                  max_failovers: int | None = None, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
                  fence: str | None = None, max_sessions_per_conn: int | None = None,
@@ -1722,6 +1750,10 @@ class Conversation:
             bool(detach_long_calls) if detach_long_calls is not None else None
         )
         self._detach_cancel_wait = max(0.05, float(detach_cancel_wait))
+        self._warm_tool_text_prompt_override: bool | None = (
+            bool(warm_tool_text_prompt) if warm_tool_text_prompt is not None else None
+        )
+        self._tool_text_settle = max(0.0, float(tool_text_settle))
         self.terminal_tools = frozenset(terminal_tools)
         self._collect_window_override: float | None = (
             None
@@ -1769,6 +1801,10 @@ class Conversation:
         self._step_detached = False
         self._detached_cancelling = False
         self._detached_guard: set[tuple[str, str]] = set()  # refuses ONE immediate repeat of a detached call
+        self._held_tool_outputs: list[tuple[str, str, list[tuple[str, str]]]] = []
+        self._held_call_sigs: set[tuple[str, str]] = set()
+        self._held_outputs_due = 0.0
+        self._held_handoff_cancelling = False
         # Issue #201: tool activity handed off during the CURRENT user turn. A vendor
         # quota-exhaustion refusal arriving after tools executed keeps the existing
         # content_filter shape instead of triggering automatic in-turn failover (the
@@ -2057,6 +2093,16 @@ class Conversation:
                 detached_items: list[tuple[str, str, list[tuple[str, str]]]] = []
                 if detached:
                     self._detached_guard = {(c.name, canonical_args(c.arguments)) for c in self.handed}
+                    if self._held_tool_outputs:
+                        detached_items.extend(self._held_tool_outputs)
+                        self._held_tool_outputs = []
+                        self._held_call_sigs = set()
+                        self._held_outputs_due = 0.0
+                hold_long_text = (
+                    not detached
+                    and self._warm_tool_text_prompt_enabled()
+                    and self.prompt_thread is not None
+                )
                 for idx, call in enumerate(self.handed):
                     answer_text, answer_images = tool_answer(
                         decision.tool_results.get(call.id, ""), self._seen_sys_msgs
@@ -2081,10 +2127,20 @@ class Conversation:
                             (_detached_call_label(call), answer_text or "", list(answer_images or ()))
                         )
                         continue
+                    answer_text = answer_text or ""
+                    if hold_long_text and _utf8_bytes(answer_text) > TOOL_TEXT_INLINE_BYTES:
+                        # Issue #311 Stage 1: unified CLI silently truncates MCP text results above
+                        # 10,240 bytes. Answer with a compact pointer stub so sequential sibling
+                        # calls in this step can finish; _await() delivers the full fenced text via
+                        # a warm follow-up session/prompt once the settle window expires.
+                        self._held_tool_outputs.append((_detached_call_label(call), answer_text, []))
+                        self._held_call_sigs.add((call.name, canonical_args(call.arguments)))
+                        answer_text = _tool_text_stub(_utf8_bytes(answer_text))
                     # The tool result (text AND images) enters the server
                     # context here; _start_prompt is not called on this
                     # branch, so images must be priced at this point too
-                    # (round-2 review P1).
+                    # (round-2 review P1). Held long text is priced when
+                    # _start_prompt delivers the warm follow-up prompt.
                     self._sent_est += (
                         estimate_tokens(answer_text)
                         + image_estimate_tokens(len(answer_images or ()))
@@ -2100,6 +2156,8 @@ class Conversation:
                         "prev_thread": self.prompt_thread,
                         "items": detached_items,
                     }
+                elif self._held_tool_outputs:
+                    self._held_outputs_due = time.monotonic() + self._tool_text_settle
                 self.last_activity = time.monotonic()
                 self.text, self.reasoning = [], []
                 self.occupancy, self.frame_usage, self._occupancy_anchor = None, None, None
@@ -2179,7 +2237,7 @@ class Conversation:
         finally:
             if on_open is not None:
                 on_open()
-        return self._await(h["messages"], gen, h["token"])
+        return self._await(h["messages"], gen, h["token"], request=h)
 
     def _deliver_detached_prompt(self, h: dict) -> int:
         """Issue #312: deliver completed results of a detached long call via a warm ``session/prompt``.
@@ -2263,6 +2321,127 @@ class Conversation:
                     conn_dead,
                 )
                 pending_usage = self._retire("detach-failed")
+                fallback_gen = self.gen
+                self.nudged = False
+                self._turn_tool_activity = False
+                self.view = _inflight_view(h["messages"])
+        self._flush_usage(pending_usage)
+        if fallback_gen is not None:
+            self._open_interruptibly(
+                fallback_gen,
+                h["messages"],
+                h["tools"],
+                h["model"],
+                h["tools_fp"],
+                h["token"],
+                h["thinking"],
+            )
+            return fallback_gen
+        return gen
+
+    def _deliver_held_tool_outputs(self, gen: int, h: dict, *, cancel: bool) -> int:
+        """Issue #311 Stage 1: deliver held >10 KB MCP tool outputs via a warm ``session/prompt``.
+
+        Runs on the request thread outside ``self.lock`` after the sibling settle window expires
+        (``cancel=True``) or after a fast post-stub ``end`` (``cancel=False``). If cancel does not
+        settle within ``_detach_cancel_wait`` or the connection died, fails closed to
+        ``_retire("warm_tool_text_handoff_failed")`` + full cold replay without leaking any partial
+        post-stub reply.
+        """
+        token: threading.Event = h["token"]
+        with self.lock:
+            if self.closed or self.gen != gen or self.session is None or not self._held_tool_outputs:
+                return gen
+            session, prev_thread = self.session, self.prompt_thread
+            self._held_handoff_cancelling = True
+            self._held_outputs_due = 0.0
+            self._prompt_seq += 1
+
+        def drain_events() -> bool:
+            """Discard stale prompt events/calls; return True when a terminal event must be handled instead."""
+            keep: list[tuple[int, str, Any]] = []
+            while True:
+                try:
+                    ev = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if ev[0] == gen and ev[1] == "call":
+                    ev[2].abandon(HELD_HANDOFF_BUSY_TEXT, drop_connection=True)
+                elif ev[0] == gen and ev[1] in ("end", "error"):
+                    continue
+                elif ev[0] == gen:
+                    keep.append(ev)
+                else:
+                    keep.append(ev)
+            for ev in keep:
+                self.events.put(ev)
+            return any(ev[0] == gen for ev in keep)
+
+        if cancel and prev_thread is not None and prev_thread.is_alive():
+            try:
+                session.cancel()
+            except (AcpError, OSError):
+                pass
+        if prev_thread is not None and prev_thread.is_alive():
+            deadline = time.monotonic() + self._detach_cancel_wait
+            while prev_thread.is_alive():
+                if token.is_set():
+                    raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
+                if self.gen != gen or self.closed:
+                    return gen
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                prev_thread.join(timeout=min(0.1, rem))
+        if token.is_set():
+            raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
+        if drain_events():
+            return gen  # e.g. native tool (#81) or guard-loop: _await handles it fail-closed
+
+        pending_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
+        fallback_gen: int | None = None
+        with self.lock:
+            if self.closed or self.gen != gen or self.session is not session or not self._held_tool_outputs:
+                return gen
+            thread_stuck = prev_thread is not None and prev_thread.is_alive()
+            conn_dead = bool(
+                getattr(session.conn, "closed", False) or getattr(session.conn, "exited", False)
+            )
+            if not thread_stuck and not conn_dead:
+                # Discard stray post-stub chunks and partial usage_update frames before starting fresh prompt.
+                while True:
+                    try:
+                        session.updates.get_nowait()
+                    except queue.Empty:
+                        break
+                _, pending_usage = self._rebind_session_usage(
+                    session,
+                    self._turn_session_id,
+                    getattr(session, "effective_model", None) or self._turn_model or "antigravity-acp",
+                )
+                held = self._held_tool_outputs
+                self._held_tool_outputs = []
+                self._held_call_sigs = set()
+                self._held_handoff_cancelling = False
+                self._held_outputs_due = 0.0
+                prompts = _render_held_prompts(held, self.images, self.fence)
+                self._pending_prompts = prompts[1:]
+                # Goes through _start_prompt() so _hop_wm/_hop_seg_base/_hop_dirty/_last_hop_ratio reset
+                # cleanly while PermissionGate and _turn_tool_activity remain intact.
+                self._start_prompt(gen, prompts[0])
+                logger.info(
+                    "acp-mcp: delivered %d long text tool output(s) (%d bytes) via %d warm session/prompt(s)",
+                    len(held),
+                    sum(_utf8_bytes(text) for _, text, _ in held),
+                    len(prompts),
+                )
+            else:
+                logger.warning(
+                    "acp-mcp: warm long-text handoff degraded (thread_stuck=%s conn_dead=%s); replaying instead",
+                    thread_stuck,
+                    conn_dead,
+                )
+                pending_usage = self._retire("warm_tool_text_handoff_failed")
                 fallback_gen = self.gen
                 self.nudged = False
                 self._turn_tool_activity = False
@@ -2860,6 +3039,10 @@ class Conversation:
         self._hop_seg_base = None
         self._hop_dirty = False
         self._last_hop_ratio = None
+        self._held_tool_outputs = []
+        self._held_call_sigs = set()
+        self._held_outputs_due = 0.0
+        self._held_handoff_cancelling = False
         self.last_activity = time.monotonic()
         self._prompt_seq += 1
         pseq = self._prompt_seq
@@ -2900,6 +3083,10 @@ class Conversation:
         self._prompt_seq += 1
         self._step_detached = False
         self._detached_cancelling = False
+        self._held_tool_outputs = []
+        self._held_call_sigs = set()
+        self._held_outputs_due = 0.0
+        self._held_handoff_cancelling = False
         self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
         self.view = replace(self.view, live=False, handed_out=(), retired=True)
         if session is None:
@@ -2943,6 +3130,19 @@ class Conversation:
             elif self._detached_cancelling or self._step_detached:
                 # Late call emitted by the prompt being cancelled during detach; never execute.
                 refusal = DETACHED_BUSY_TEXT
+            elif self._held_handoff_cancelling:
+                # Post-stub call arriving while held-output cancel/handoff is underway; never execute.
+                refusal = HELD_HANDOFF_BUSY_TEXT
+            elif self._held_tool_outputs and (
+                (call.name, canonical_args(call.arguments)) in self._held_call_sigs
+                or bool(self.text or self.reasoning)
+            ):
+                # Issue #311: unmatched post-stub tool retry (exact repeat of an already-stubbed call,
+                # or a new call emitted after post-stub generation began). Suppress immediately and
+                # trigger warm follow-up delivery instead of surfacing it to Hermes.
+                self._held_handoff_cancelling = True
+                self._held_outputs_due = 0.0
+                refusal = HELD_HANDOFF_BUSY_TEXT
             elif self._pending_prompts:
                 # A priming part is in flight. Refuse BEFORE self.guard: a
                 # guarded call issued twice during priming must not end the
@@ -2991,6 +3191,11 @@ class Conversation:
         if self._detach_long_calls_override is not None:
             return self._detach_long_calls_override
         return _plugin_config.detach_long_calls(source_env=self._env_source)
+
+    def _warm_tool_text_prompt_enabled(self) -> bool:
+        if self._warm_tool_text_prompt_override is not None:
+            return self._warm_tool_text_prompt_override
+        return _plugin_config.warm_tool_text_prompt(source_env=self._env_source)
 
     def _detach_step(self, gen: int, call: ParkedCall) -> bool:
         """Opt-in (issue #312): detach a handed call that outlived the parked deadline.
@@ -3349,7 +3554,14 @@ class Conversation:
         self._gen_output_fold_base = self._gen_output_est
         return usage
 
-    def _await(self, messages: list[dict[str, Any]], gen: int, token: threading.Event) -> dict:
+    def _await(
+        self,
+        messages: list[dict[str, Any]],
+        gen: int,
+        token: threading.Event,
+        *,
+        request: dict[str, Any] | None = None,
+    ) -> dict:
         step_deadline = self.step_deadline
         while True:
             if token.is_set():
@@ -3364,8 +3576,21 @@ class Conversation:
             if conn is not None and conn.saw_rate_limit:
                 raise self._fail(gen, "rate-limit", RateLimited("Antigravity reported 429 RESOURCE_EXHAUSTED"),
                                  drop_conn=True)
+            wait = 0.2
+            if self._held_tool_outputs and request is not None:
+                # Issue #311: sibling batch ends as soon as post-stub text/thought starts, a post-stub
+                # retry trips _held_handoff_cancelling, or the settle timer expires with no new sibling.
+                left = (
+                    0.0
+                    if (self.text or self.reasoning or self._held_handoff_cancelling)
+                    else self._held_outputs_due - time.monotonic()
+                )
+                if left <= 0 and self.events.empty():
+                    gen = self._deliver_held_tool_outputs(gen, request, cancel=True)
+                    continue
+                wait = min(0.2, max(0.001, left))
             try:
-                egen, kind, payload = self.events.get(timeout=0.2)
+                egen, kind, payload = self.events.get(timeout=wait)
             except queue.Empty:
                 if time.monotonic() - self.last_activity > step_deadline:
                     raise self._fail(gen, "step-timeout", StepTimeout(
@@ -3403,10 +3628,23 @@ class Conversation:
                 if not calls:
                     continue
                 self._drain_updates(gen)
+                if self._held_tool_outputs and request is not None and (
+                    self.text or self.reasoning or self._held_handoff_cancelling
+                ):
+                    # Post-stub chunks landed before we handed out a late call: suppress the call
+                    # instead of surfacing it to Hermes and deliver the held outputs immediately.
+                    with self.lock:
+                        self._held_handoff_cancelling = True
+                        self._held_outputs_due = 0.0
+                    for c in calls:
+                        c.answer(HELD_HANDOFF_BUSY_TEXT, is_error=True)
+                    continue
                 retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
                 with self.lock:
                     if self.gen != gen or token.is_set():
                         continue  # retired/cancelled meanwhile: the loop top raises
+                    if self._held_tool_outputs:
+                        self._held_outputs_due = 0.0  # pause settle timer while Hermes runs sibling call
                     self.handed = calls
                     # Issue #201: tool activity handed off this turn suppresses automatic
                     # in-turn failover for a later vendor-quota refusal (#81-class invariant).
@@ -3430,6 +3668,15 @@ class Conversation:
                 self._drain_updates(gen)
                 if payload.stop_reason == "cancelled":
                     raise self._fail(gen, "prompt-cancelled", CancelledByUser("prompt cancelled"))
+                if self._held_tool_outputs and request is not None and payload.stop_reason != "refusal":
+                    # Fast-end before settle timer expired: suppress the post-stub reply (charge its
+                    # tokens since it stays in native context) and deliver held outputs warmly without cancel.
+                    with self.lock:
+                        self._gen_output_est += (
+                            estimate_tokens("".join(self.text)) + estimate_tokens("".join(self.reasoning))
+                        )
+                    gen = self._deliver_held_tool_outputs(gen, request, cancel=False)
+                    continue
                 # Issues #201 / #241: the vendor's quota-exhaustion wall arrives either as
                 # stop reason ``refusal`` (legacy wall) or ``end_turn`` (unified-CLI in-band
                 # "Individual quota reached." digest) whose leading text is the quota digest.
@@ -3484,6 +3731,10 @@ class Conversation:
                         self._start_prompt(gen, [{"type": "text", "text": NUDGE_TEXT.format(reply=reply.strip())}])
                         continue
                     self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
+                    self._held_tool_outputs = []
+                    self._held_call_sigs = set()
+                    self._held_outputs_due = 0.0
+                    self._held_handoff_cancelling = False
                     self.view = view_after(messages, prefix_drifted=self.view.prefix_drifted)
                     if self.server is not None:
                         self.server.clear_completed()
@@ -3571,6 +3822,7 @@ class Registry:
                  max_idle_warm: int | None = None, max_failovers: int | None = None,
                  collect_window: float | None = None,
                  detach_long_calls: bool | None = None,
+                 warm_tool_text_prompt: bool | None = None,
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
                  resume_scope: str = ""):
@@ -3580,6 +3832,7 @@ class Registry:
         self._max_failovers = max_failovers
         self._collect_window = collect_window
         self._detach_long_calls = detach_long_calls
+        self._warm_tool_text_prompt = warm_tool_text_prompt
         self._env_source = dict(env_source) if env_source is not None else None
         self._resume_store_path = resume_store_path
         self._resume_scope = str(resume_scope or "").strip()
@@ -3598,7 +3851,8 @@ class Registry:
             return Conversation("", self._spawn, stateless=True,
                                 max_failovers=self._max_failovers,
                                 collect_window=self._collect_window,
-                                detach_long_calls=self._detach_long_calls)
+                                detach_long_calls=self._detach_long_calls,
+                                warm_tool_text_prompt=self._warm_tool_text_prompt)
         now = time.monotonic()
         ttl, cap = self._limits()
         with self._lock:
@@ -3621,6 +3875,7 @@ class Registry:
                                   max_failovers=self._max_failovers,
                                   collect_window=self._collect_window,
                                   detach_long_calls=self._detach_long_calls,
+                                  warm_tool_text_prompt=self._warm_tool_text_prompt,
                                   env_source=self._env_source,
                                   resume_store_path=self._resume_store_path,
                                   resume_scope=self._resume_scope)
@@ -3630,6 +3885,7 @@ class Registry:
                                                             max_failovers=self._max_failovers,
                                                             collect_window=self._collect_window,
                                                             detach_long_calls=self._detach_long_calls,
+                                                            warm_tool_text_prompt=self._warm_tool_text_prompt,
                                                             env_source=self._env_source,
                                                             resume_store_path=self._resume_store_path,
                                                             resume_scope=self._resume_scope)
@@ -3652,6 +3908,7 @@ class Registry:
             max_failovers=self._max_failovers,
             collect_window=self._collect_window,
             detach_long_calls=self._detach_long_calls,
+            warm_tool_text_prompt=self._warm_tool_text_prompt,
             env_source=env_source,
         )
 
