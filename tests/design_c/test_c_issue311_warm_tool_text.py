@@ -439,3 +439,50 @@ def test_usage_hop_chain_resets_cleanly_and_preserves_gate_and_turn_tool_activit
             conv3.run(msgs3, TOOLS, "fake-model")
     finally:
         conv3.close()
+
+
+def test_refusal_after_stub_clears_held_outputs_so_next_continue_stays_clean(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "refusal_clear.log"
+    script = [
+        [
+            {"call": {"name": "fetch", "arguments": {"k": "refused"}}},
+            {"text": "cannot comply"},
+            {"stop_reason": "refusal"},
+        ],
+        [{"text": "clean continue reply"}],
+    ]
+    conv = Conversation(
+        "k-refusal-clear",
+        _make_spawn(log, script),
+        collect_window=0.0,
+        warm_tool_text_prompt=True,
+        tool_text_settle=0.5,
+    )
+    msgs: list[dict[str, Any]] = [SYS, {"role": "user", "content": "read refused"}]
+    try:
+        r1 = conv.run(msgs, TOOLS, "fake-model")
+        sid1 = conv.session.session_id
+        msgs += [asst(r1["tool_calls"]), *tool_rows(r1["tool_calls"], [_marked_payload(25, "REF-MID")])]
+        r2 = conv.run(msgs, TOOLS, "fake-model")
+        assert r2["finish_reason"] == "content_filter"
+        assert r2["text"] == "cannot comply"
+        assert conv.session is not None and conv.session.session_id == sid1
+        # Held state must be completely cleared so the next continue turn is unaffected.
+        assert conv._held_tool_outputs == []
+        assert conv._held_call_sigs == set()
+        assert conv._held_outputs_due == 0.0
+        assert conv._held_handoff_cancelling is False
+
+        msgs += [{"role": "assistant", "content": r2["text"]}, {"role": "user", "content": "follow-up question"}]
+        r3 = conv.run(msgs, TOOLS, "fake-model")
+        assert r3["text"] == "clean continue reply"
+        assert conv.session is not None and conv.session.session_id == sid1
+        assert [e for e in events(log) if e["ev"] == "cancel"] == []
+    finally:
+        conv.close()
+
+    prompts = [e for e in events(log) if e["ev"] == "prompt"]
+    assert len(prompts) == 2
+    assert "MIDDLE_MARKER=REF-MID" not in prompts[1]["text"]

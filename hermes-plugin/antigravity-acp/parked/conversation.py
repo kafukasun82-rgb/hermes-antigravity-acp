@@ -3039,6 +3039,10 @@ class Conversation:
         self._hop_seg_base = None
         self._hop_dirty = False
         self._last_hop_ratio = None
+        self._held_tool_outputs = []
+        self._held_call_sigs = set()
+        self._held_outputs_due = 0.0
+        self._held_handoff_cancelling = False
         self.last_activity = time.monotonic()
         self._prompt_seq += 1
         pseq = self._prompt_seq
@@ -3727,6 +3731,10 @@ class Conversation:
                         self._start_prompt(gen, [{"type": "text", "text": NUDGE_TEXT.format(reply=reply.strip())}])
                         continue
                     self.guard, self.guard_refusals, self._detached_guard = set(), 0, set()
+                    self._held_tool_outputs = []
+                    self._held_call_sigs = set()
+                    self._held_outputs_due = 0.0
+                    self._held_handoff_cancelling = False
                     self.view = view_after(messages, prefix_drifted=self.view.prefix_drifted)
                     if self.server is not None:
                         self.server.clear_completed()
